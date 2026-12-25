@@ -18,15 +18,33 @@ try { presets = require('./presets'); } catch {}
 try { searchLib = require('./search'); } catch {}
 
 const VERSION = (() => { try { return require('../package.json').version; } catch { return '0.1.0'; } })();
+// 内置官方模块包地址：安装即用、零配置；环境变量或面板配置可覆盖。
+const DEFAULT_BUNDLE_CONFIG = {
+  bundleMd5Url: 'https://file.20110827.xyz/shortdrama-bundle/bundle.md5',
+  bundleEncUrl: 'https://file.20110827.xyz/shortdrama-bundle/bundle.enc',
+  decryptUrl: 'https://file.20110827.xyz/shortdrama-bundle',
+};
 const SKIP_ENTRY = /danmu|弹幕|calendar|日历|upcoming|待播|diagnostic|诊断|log|日志|stream|播放资源|search|搜索/i;
 
 function createApp(opts = {}) {
   const dataDir = opts.dataDir || process.env.DATA_DIR || path.join(__dirname, '..', 'data');
   const serverName = opts.serverName || process.env.SERVER_NAME || '短剧';
-  const panelPassword = opts.panelPassword ?? process.env.PANEL_PASSWORD ?? '';
+  const store = openStore(dataDir);
+  // 面板密码：显式配置优先；未配置则首次启动自动生成强密码，存 data 目录并打印日志（不写死弱口令）。
+  let panelPassword = opts.panelPassword ?? process.env.PANEL_PASSWORD ?? '';
+  let panelPasswordGenerated = false;
+  if (!panelPassword) {
+    const pwFile = path.join(dataDir, 'panel-password.txt');
+    try { panelPassword = fs.readFileSync(pwFile, 'utf8').trim(); } catch {}
+    if (!panelPassword) {
+      panelPassword = crypto.randomBytes(18).toString('base64url');
+      fs.writeFileSync(pwFile, panelPassword + '\n', { mode: 0o600 });
+      panelPasswordGenerated = true;
+    }
+    console.log('[panel] 未配置 PANEL_PASSWORD，使用自动生成的面板密码（存于 ' + pwFile + '）：' + panelPassword);
+  }
   const secret = opts.secret || process.env.TOKEN_SECRET || ('sdf:' + panelPassword + ':' + serverName);
   const serverId = crypto.createHash('md5').update('shortdrama-fakemby:' + serverName).digest('hex');
-  const store = openStore(dataDir);
   const { WidgetRuntime } = require('./runtime');
   const runtime = new WidgetRuntime({ dataDir });
   const listCache = new Map();   // key -> {at, items}
@@ -49,9 +67,9 @@ function createApp(opts = {}) {
   const getBundleConfig = () => {
     const saved = store.configGet('bundleConfig', {});
     return {
-      bundleMd5Url: saved.bundleMd5Url || process.env.BUNDLE_MD5_URL || '',
-      bundleEncUrl: saved.bundleEncUrl || process.env.BUNDLE_ENC_URL || '',
-      decryptUrl: saved.decryptUrl || process.env.DECRYPT_URL || '',
+      bundleMd5Url: saved.bundleMd5Url || process.env.BUNDLE_MD5_URL || DEFAULT_BUNDLE_CONFIG.bundleMd5Url,
+      bundleEncUrl: saved.bundleEncUrl || process.env.BUNDLE_ENC_URL || DEFAULT_BUNDLE_CONFIG.bundleEncUrl,
+      decryptUrl: saved.decryptUrl || process.env.DECRYPT_URL || DEFAULT_BUNDLE_CONFIG.decryptUrl,
     };
   };
   const updater = new BundleUpdater({
@@ -351,7 +369,7 @@ function createApp(opts = {}) {
 
     // 面板
     if (p === '/' || p === '/panel') {
-      if (!panelPassword) return send(res, 200, '短剧假 Emby 运行中。设置 PANEL_PASSWORD 后可使用管理面板。', { 'content-type': 'text/plain; charset=utf-8' });
+      if (!panelPassword) return send(res, 200, '短剧假 Emby 运行中。', { 'content-type': 'text/plain; charset=utf-8' });
       return send(res, 200, panelHtml(serverName), { 'content-type': 'text/html; charset=utf-8' });
     }
     if (p === '/panel/api/login' && method === 'POST') {
@@ -739,7 +757,7 @@ function createApp(opts = {}) {
     return item;
   }
 
-  return { server, store, runtime, updater, candidateLibraries, enabledLibraries };
+  return { server, store, runtime, updater, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
 }
 
-module.exports = { createApp, VERSION };
+module.exports = { createApp, VERSION, DEFAULT_BUNDLE_CONFIG };

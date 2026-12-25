@@ -5,9 +5,12 @@ services:
     restart: unless-stopped
     ports:
       - "${PORT:-8096}:8096"
+    # 全部可选：不设任何环境变量即可 docker compose up -d 安装即用。
+    # 模块包地址已内置官方地址；面板密码未设时首次启动自动生成
+    # （见容器日志与 data/panel-password.txt）。
     environment:
-      PANEL_PASSWORD: "${PANEL_PASSWORD:?请在 .env 设置 PANEL_PASSWORD}"
-      TOKEN_SECRET: "${TOKEN_SECRET:?请在 .env 设置随机 TOKEN_SECRET}"
+      PANEL_PASSWORD: "${PANEL_PASSWORD:-}"
+      TOKEN_SECRET: "${TOKEN_SECRET:-}"
       SERVER_NAME: "${SERVER_NAME:-短剧}"
       BUNDLE_MD5_URL: "${BUNDLE_MD5_URL:-}"
       BUNDLE_ENC_URL: "${BUNDLE_ENC_URL:-}"

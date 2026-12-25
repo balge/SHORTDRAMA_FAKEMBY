@@ -94,7 +94,17 @@ class BundleUpdater {
       if (!bundle || !Array.isArray(bundle.modules)) throw new Error('解密结果格式异常');
 
       // 同 md5 之前已自检通过（重启恢复场景）跳过自检，加快启动
-      if (!alreadyVerified) await this.selfTest(bundle); // 失败抛错，旧版保留
+      if (!alreadyVerified) {
+        try { await this.selfTest(bundle); this.state.lastError = null; } // 更新场景失败抛错，旧版保留
+        catch (e) {
+          // 首次安装没有旧版可保留：单个平台接口临时不可达不应让整包装不上，
+          // 先加载全部模块，该平台恢复后自愈；面板状态里保留告警。
+          const firstInstall = !this.loadedMd5 && this.runtime.list().length === 0;
+          if (!firstInstall) throw e;
+          this.state.lastError = '首次安装自检未全过（已先行加载）: ' + String(e && e.message || e);
+          this.log.error('[bundle]', this.state.lastError);
+        }
+      }
 
       // 切换：先加载新模块，再移除包里已不存在的旧模块
       const before = new Set(this.runtime.list().map(m => m.id));
@@ -104,7 +114,7 @@ class BundleUpdater {
 
       this.state = {
         md5: remoteMd5, version: bundle.version || null,
-        updatedAt: Date.now(), lastError: null, lastCheckAt: this.state.lastCheckAt,
+        updatedAt: Date.now(), lastError: this.state.lastError || null, lastCheckAt: this.state.lastCheckAt,
         modules: loaded,
       };
       this.saveState();

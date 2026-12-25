@@ -15,19 +15,13 @@
 
 ## 快速开始（Docker）
 
+安装即用，什么都不用配置（模块包地址已内置官方地址）：
+
 ```bash
-cat > .env <<'EOF'
-PANEL_PASSWORD=改成强密码
-TOKEN_SECRET=改成随机字符串
-# 模块包地址（可选；不填则用本地模块目录，见下）
-BUNDLE_MD5_URL=https://example.com/bundle/bundle.md5
-BUNDLE_ENC_URL=https://example.com/bundle/bundle.enc
-DECRYPT_URL=https://example.com/bundle
-EOF
 docker compose up -d --build
 ```
 
-打开 `http://你的IP:8096`，面板密码登录 → 创建 Emby 账号 → 播放器添加服务器 `http://你的IP:8096`，用该账号登录。
+打开 `http://你的IP:8096` 进入管理面板。面板密码未配置时首次启动自动生成强密码，打印在容器日志（`docker compose logs`）并存于 `data/panel-password.txt`。用该密码登录面板 → 创建 Emby 账号 → 播放器添加服务器 `http://你的IP:8096`，用该账号登录。
 
 > 公网部署请务必套 HTTPS 反向代理（Caddy/Nginx），面板与 Emby 共用端口。
 
@@ -36,7 +30,8 @@ docker compose up -d --build
 需要 Node >= 22.5（用内置 `node:sqlite`），零 npm 依赖。
 
 ```bash
-PANEL_PASSWORD=强密码 TOKEN_SECRET=随机串 node server.js
+node server.js
+# 面板密码自动生成，见启动日志与 data/panel-password.txt
 ```
 
 ## 配置（环境变量）
@@ -44,11 +39,11 @@ PANEL_PASSWORD=强密码 TOKEN_SECRET=随机串 node server.js
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PORT` / `HOST` | `8096` / `0.0.0.0` | 监听地址 |
-| `PANEL_PASSWORD` | 空（面板禁用） | 管理面板密码 |
-| `TOKEN_SECRET` | 由面板密码派生 | 会话密钥，请显式设置随机串 |
+| `PANEL_PASSWORD` | 自动生成 | 管理面板密码；未设时首次启动生成并存 `data/panel-password.txt`、打印日志 |
+| `TOKEN_SECRET` | 由面板密码派生 | 会话密钥，可选显式设置随机串 |
 | `SERVER_NAME` | `短剧` | 播放器里显示的服务器名 |
 | `DATA_DIR` | `./data` | SQLite、模块 storage、缓存目录 |
-| `BUNDLE_MD5_URL` / `BUNDLE_ENC_URL` / `DECRYPT_URL` | 空 | 加密模块包与解密服务地址，也可在面板里填 |
+| `BUNDLE_MD5_URL` / `BUNDLE_ENC_URL` / `DECRYPT_URL` | 内置官方地址 `https://file.20110827.xyz/shortdrama-bundle/...` | 加密模块包与解密服务地址，一般不用改；环境变量或面板配置可覆盖 |
 | `UPDATE_INTERVAL_MIN` | `360` | 模块包轮询间隔（分钟），0 关闭 |
 | `MODULE_DIR` | 空 | 本地明文模块目录（自备模块/开发用，启动时加载其中 .js） |
 | `STREAM_PROXY` | `auto` | `auto`=带防盗链头才代理，`always`/`never` |
