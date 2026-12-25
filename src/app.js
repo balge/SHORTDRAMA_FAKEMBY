@@ -13,6 +13,7 @@ const { panelHtml } = require('./panel');
 const { placeholderSvg, placeholderTag, bookshelfSvg, bookshelfTag } = require('./cover');
 const { BundleUpdater } = require('./bundle-updater');
 const { sortStreams } = require('./quality');
+const { DataCache } = require('./cache');
 
 let presets = { buildLibraries: () => [], genreOptionsOf: () => [] };
 let searchLib = { mergeSearchResults: (kw, per) => per.flatMap(p => p.items.map(i => ({ ...i, platform: p.platform }))) };
@@ -49,13 +50,17 @@ function createApp(opts = {}) {
   const serverId = crypto.createHash('md5').update('shortdrama-fakemby:' + serverName).digest('hex');
   const { WidgetRuntime } = require('./runtime');
   const runtime = new WidgetRuntime({ dataDir });
-  const listCache = new Map();   // key -> {at, items}
-  const detailCache = new Map(); // seriesId -> {at, detail}
   const streamSources = new Map(); // sourceId -> {url, headers, at}
-  const libCoverCache = new Map(); // libId -> {at, urls, svg}（书架封面海报与生成图缓存）
+  const libCoverCache = new Map(); // libId -> {at, urls, svg}（书架封面生成图缓存，海报 URL 另落盘）
   const libCoverInflight = new Map();
-  const LIST_TTL = 5 * 60000, DETAIL_TTL = 10 * 60000;
+  // 数据缓存（落盘 SQLite）：列表 15 分钟、榜单 30 分钟、详情 1 小时、搜索 5 分钟；
+  // 过期先返旧数据后台刷新；播放解析不缓存（签名过期）；封面 6 小时。
+  const cache = new DataCache(store);
+  const LIST_TTL = 15 * 60000, RANK_TTL = 30 * 60000;
+  const DETAIL_TTL = 60 * 60000, SEARCH_TTL = 5 * 60000;
   const COVER_TTL = 6 * 3600000, COVER_RETRY_TTL = 10 * 60000;
+  const isRankLib = lib => /榜|排行|rank|hot/i.test([lib.name, lib.entryTitle, lib.functionName].join(' '));
+  const listTtlOf = lib => (isRankLib(lib) ? RANK_TTL : LIST_TTL);
 
   // 本地明文模块目录（开发/自备模块；生产走加密包）
   const moduleDir = opts.moduleDir || process.env.MODULE_DIR || '';
@@ -138,20 +143,18 @@ function createApp(opts = {}) {
   const libraryById = id => candidateLibraries().find(l => l.id === id);
 
   // ---------- 模块调用 ----------
-  async function callList(lib, page, extraParams = {}) {
-    const key = lib.key + '|' + page + '|' + JSON.stringify(extraParams);
-    const hit = listCache.get(key);
-    if (hit && Date.now() - hit.at < LIST_TTL) return hit.items;
-    const result = await runtime.invoke(lib.widgetId, lib.functionName,
-      { ...(lib.params || {}), ...extraParams, page }, { timeoutMs: 60000 });
-    const items = Array.isArray(result) ? result : [];
-    listCache.set(key, { at: Date.now(), items });
-    return items;
+  async function callList(lib, page, extraParams = {}, { force = false } = {}) {
+    const key = 'list:' + lib.key + '|' + page + '|' + JSON.stringify(extraParams);
+    return cache.fetch(key, 'list', listTtlOf(lib), async () => {
+      const result = await runtime.invoke(lib.widgetId, lib.functionName,
+        { ...(lib.params || {}), ...extraParams, page }, { timeoutMs: 60000 });
+      return Array.isArray(result) ? result : [];
+    }, { force });
   }
-  async function listItems(lib, start, limit, extraParams = {}) {
+  async function listItems(lib, start, limit, extraParams = {}, { force = false } = {}) {
     const out = []; const seen = new Set();
     for (let page = 1; page <= 6 && out.length < start + limit; page++) {
-      const items = await callList(lib, page, extraParams);
+      const items = await callList(lib, page, extraParams, { force });
       if (!items.length) break;
       for (const it of items) {
         const link = it.link || it.id;
@@ -163,17 +166,32 @@ function createApp(opts = {}) {
     // 顺手记库封面海报：第一页前五部有海报的剧（无筛选条件时），立在书架上
     if (start === 0 && !Object.keys(extraParams).length) {
       const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 8);
-      if (urls.length) libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
+      if (urls.length) {
+        libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
+        cache.put('cover:' + lib.id, 'cover', urls, COVER_TTL);
+      }
     }
     return { total: out.length, items: out.slice(start, start + limit) };
   }
   // 库封面：书架风格生成图（库名铭牌+书脊+海报立架上，缓存 6 小时）
-  function libCoverTag(lib) {
+  function coverUrlsOf(lib) {
     const hit = libCoverCache.get(lib.id);
-    return bookshelfTag(lib.name, lib.platform, (hit && hit.urls) || []);
+    if (hit && hit.urls && hit.urls.length) return hit.urls;
+    const saved = cache.peek('cover:' + lib.id); // 落盘海报 URL，重启后封面不空
+    return (saved && saved.value) || [];
+  }
+  function libCoverTag(lib) {
+    return bookshelfTag(lib.name, lib.platform, coverUrlsOf(lib));
   }
   function refreshLibCover(lib) {
-    const hit = libCoverCache.get(lib.id);
+    let hit = libCoverCache.get(lib.id);
+    if (!hit) {
+      const saved = cache.peek('cover:' + lib.id);
+      if (saved && saved.value && saved.value.length) {
+        hit = { at: saved.updatedAt, urls: saved.value, svg: '' };
+        libCoverCache.set(lib.id, hit);
+      }
+    }
     const ttl = hit && hit.urls && hit.urls.length ? COVER_TTL : COVER_RETRY_TTL;
     if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.urls || []);
     if (libCoverInflight.has(lib.id)) return libCoverInflight.get(lib.id);
@@ -182,6 +200,7 @@ function createApp(opts = {}) {
         const items = await callList(lib, 1);
         const urls = [...new Set(items.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 8);
         libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
+        if (urls.length) cache.put('cover:' + lib.id, 'cover', urls, COVER_TTL);
         return urls;
       } catch {
         if (!hit) libCoverCache.set(lib.id, { at: Date.now(), urls: [], svg: '' });
@@ -202,11 +221,10 @@ function createApp(opts = {}) {
     return { id, widgetId: lib.widgetId, platform: lib.platform, link, libraryId: lib.id };
   }
   async function loadDetail(rec) {
-    const hit = detailCache.get(rec.id);
-    if (hit && Date.now() - hit.at < DETAIL_TTL) return hit.detail;
-    const detail = await runtime.invoke(rec.widgetId, 'loadDetail', rec.link, { timeoutMs: 60000 });
-    const d = detail && typeof detail === 'object' ? detail : {};
-    detailCache.set(rec.id, { at: Date.now(), detail: d });
+    const d = await cache.fetch('detail:' + rec.id, 'detail', DETAIL_TTL, async () => {
+      const detail = await runtime.invoke(rec.widgetId, 'loadDetail', rec.link, { timeoutMs: 60000 });
+      return detail && typeof detail === 'object' ? detail : {};
+    });
     // 注册分集条目，进度/收藏/续播靠它
     (d.episodeItems || []).forEach((ep, i) => {
       const item = E.episodeItem(rec, d, ep, i, ctxFor(null));
@@ -246,6 +264,15 @@ function createApp(opts = {}) {
     }));
   }
   async function aggregateSearch(keyword) {
+    const merged = await cache.fetch('search:' + keyword.trim().toLowerCase(), 'search', SEARCH_TTL,
+      () => aggregateSearchUncached(keyword));
+    return merged.map(({ item, platform, widgetId }) => {
+      const lib = { widgetId, platform, id: undefined };
+      const rec = registerSeries(lib, item);
+      return { item, rec };
+    }).filter(x => x.rec.widgetId);
+  }
+  async function aggregateSearchUncached(keyword) {
     const widgets = [...new Map(enabledLibraries().map(l => [l.widgetId, l])).values()];
     const perPlatform = await Promise.all(widgets.map(async lib => {
       const meta = runtime.get(lib.widgetId);
@@ -258,12 +285,11 @@ function createApp(opts = {}) {
       } catch { return { platform: lib.platform, widgetId: lib.widgetId, items: [] }; }
     }));
     const merged = searchLib.mergeSearchResults(keyword, perPlatform);
+    // 只缓存可序列化结果，条目注册在命中后重做（保证 items 表始终有记录）
     return merged.map(it => {
       const src = perPlatform.find(p => p.platform === it.platform) || perPlatform[0];
-      const lib = { widgetId: it.widgetId || (src && src.widgetId), platform: it.platform, id: undefined };
-      const rec = registerSeries(lib, it);
-      return { item: it, rec };
-    }).filter(x => x.rec.widgetId);
+      return { item: it, platform: it.platform, widgetId: it.widgetId || (src && src.widgetId) };
+    }).filter(x => x.widgetId);
   }
 
   // 反代（frp/nginx HTTPS）后拼绝对 URL 要尊重 X-Forwarded-Proto/Host，
@@ -386,7 +412,7 @@ function createApp(opts = {}) {
   async function libBookshelfSvg(lib) {
     const hit = libCoverCache.get(lib.id);
     if (hit && hit.svg && Date.now() - hit.at < COVER_TTL) return hit.svg;
-    let urls = (hit && hit.urls) || [];
+    let urls = (hit && hit.urls && hit.urls.length) ? hit.urls : coverUrlsOf(lib);
     if (!urls.length) {
       urls = await Promise.race([
         refreshLibCover(lib),
@@ -466,11 +492,57 @@ function createApp(opts = {}) {
     if (p.startsWith('/panel/api/')) {
       if (!panelAuthed(req)) return send(res, 401, { error: '未登录面板' });
       if (p === '/panel/api/status') {
+        const libs = candidateLibraries();
         return send(res, 200, {
+          server: { name: serverName, version: VERSION },
           modules: runtime.list().map(m => ({ id: m.id, title: m.title, version: m.version })),
           bundle: updater.status(), config: getBundleConfig(),
-          users: store.listUsers(), libraries: candidateLibraries(),
+          users: store.listUsers(),
+          libraries: libs.map(l => ({
+            ...l,
+            coverUrl: '/panel/api/libraries/' + l.id + '/cover',
+            cacheTtlMinutes: Math.round(listTtlOf(l) / 60000),
+            cachedAt: (cache.peek('list:' + l.key + '|1|{}') || {}).updatedAt || null,
+          })),
+          cache: cache.status(),
         });
+      }
+      // 面板库封面缩略图：走面板 cookie 鉴权，img 标签同源自动带 cookie
+      // （Emby 图片端点认 Emby token，面板登录态在那边过不了，这就是后台看不到封面的原因之一）
+      const panelCover = /^\/panel\/api\/libraries\/([^/]+)\/cover$/.exec(p);
+      if (panelCover && method === 'GET') {
+        const lib = libraryById(panelCover[1]);
+        if (!lib) return sendPlaceholder(res, '媒体库', '');
+        const svg = await libBookshelfSvg(lib);
+        res.writeHead(200, {
+          'content-type': 'image/svg+xml; charset=utf-8',
+          'content-length': Buffer.byteLength(svg),
+          'cache-control': 'private, max-age=3600',
+        });
+        return res.end(svg);
+      }
+      if (p === '/panel/api/cache/refresh' && method === 'POST') {
+        const body = await readBody(req);
+        const libs = candidateLibraries().filter(l => l.enabled &&
+          (!body.libraryKey || l.key === body.libraryKey));
+        if (!libs.length) return send(res, 404, { error: '没有可刷新的库' });
+        const results = [];
+        for (const lib of libs) {
+          const t0 = Date.now();
+          try {
+            const { total } = await listItems(lib, 0, 50, {}, { force: true });
+            results.push({ key: lib.key, name: lib.name, ok: true, total, ms: Date.now() - t0 });
+          } catch (e) {
+            results.push({ key: lib.key, name: lib.name, ok: false, error: e.message, ms: Date.now() - t0 });
+          }
+        }
+        return send(res, 200, { ok: true, results, cache: cache.status() });
+      }
+      if (p === '/panel/api/cache/clear' && method === 'POST') {
+        await readBody(req);
+        const removed = cache.clear();
+        libCoverCache.clear();
+        return send(res, 200, { ok: true, removed, cache: cache.status() });
       }
       if (p === '/panel/api/users' && method === 'POST') {
         const body = await readBody(req);
@@ -484,7 +556,7 @@ function createApp(opts = {}) {
         const overrides = store.configGet('libraryOverrides', {});
         for (const l of body.libraries || []) overrides[l.key] = { enabled: !!l.enabled, name: l.name, sort: Number(l.sort) };
         store.configSet('libraryOverrides', overrides);
-        listCache.clear();
+        libCoverCache.clear(); // 库名变化后书架图重生成；列表数据缓存保留
         return send(res, 200, { ok: true });
       }
       if (p === '/panel/api/config' && method === 'POST') {
@@ -498,7 +570,7 @@ function createApp(opts = {}) {
       if (p === '/panel/api/bundle/check' && method === 'POST') {
         await readBody(req);
         const r = await updater.checkAndUpdate({ force: true });
-        listCache.clear(); detailCache.clear();
+        cache.clear(); libCoverCache.clear(); // 模块更新后数据缓存全部失效
         return send(res, 200, r);
       }
       if (p === '/panel/api/modules/import' && method === 'POST') {
@@ -506,7 +578,7 @@ function createApp(opts = {}) {
         if (!body.source) return send(res, 400, { error: '缺少 source' });
         try {
           const id = runtime.loadSource(String(body.source), { file: body.file || 'panel-import.js' });
-          listCache.clear();
+          cache.clear(); libCoverCache.clear();
           return send(res, 200, { ok: true, id });
         } catch (e) { return send(res, 400, { error: e.message }); }
       }
@@ -855,7 +927,7 @@ function createApp(opts = {}) {
     return item;
   }
 
-  return { server, store, runtime, updater, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
+  return { server, store, runtime, updater, cache, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
 }
 
 module.exports = { createApp, VERSION, DEFAULT_BUNDLE_CONFIG };

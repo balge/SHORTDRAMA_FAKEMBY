@@ -23,6 +23,12 @@ function openStore(dataDir) {
       link TEXT, parent_id TEXT, ep_index INTEGER, ep_number INTEGER, ep_link TEXT,
       title TEXT, meta_json TEXT, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS data_cache(
+      key TEXT PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL,
+      size INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL, last_access INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_data_cache_kind ON data_cache(kind);
+    CREATE INDEX IF NOT EXISTS idx_data_cache_access ON data_cache(last_access);
   `);
 
   const hashPassword = (password, salt) =>
@@ -133,6 +139,55 @@ function openStore(dataDir) {
     configSet(key, value) {
       db.prepare('INSERT INTO config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
         .run(key, JSON.stringify(value));
+    },
+    // ---- data cache（列表/详情/搜索/封面海报 URL，落盘重启不丢）----
+    cacheGet(key) {
+      const r = db.prepare('SELECT * FROM data_cache WHERE key=?').get(String(key));
+      if (!r) return null;
+      db.prepare('UPDATE data_cache SET last_access=? WHERE key=?').run(Date.now(), String(key));
+      try {
+        return { value: JSON.parse(r.value), kind: r.kind, updatedAt: r.updated_at, expiresAt: r.expires_at };
+      } catch { return null; }
+    },
+    cacheSet(key, kind, value, updatedAt, expiresAt) {
+      const text = JSON.stringify(value);
+      db.prepare(`INSERT INTO data_cache(key,kind,value,size,updated_at,expires_at,last_access)
+        VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value,
+          size=excluded.size, updated_at=excluded.updated_at,
+          expires_at=excluded.expires_at, last_access=excluded.last_access`)
+        .run(String(key), String(kind), text, Buffer.byteLength(text), updatedAt, expiresAt, updatedAt);
+    },
+    cacheDeletePrefix(prefix) {
+      if (!prefix) return db.prepare('DELETE FROM data_cache').run().changes;
+      return db.prepare('DELETE FROM data_cache WHERE key LIKE ? ESCAPE ?')
+        .run(String(prefix).replace(/[%_\\]/g, c => '\\' + c) + '%', '\\').changes;
+    },
+    cacheClear() { return db.prepare('DELETE FROM data_cache').run().changes; },
+    cacheStats() {
+      const total = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes FROM data_cache').get();
+      const byKind = {};
+      for (const r of db.prepare(
+        'SELECT kind, COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes, MAX(updated_at) AS latest FROM data_cache GROUP BY kind').all()) {
+        byKind[r.kind] = { entries: r.n, bytes: r.bytes, latestAt: r.latest };
+      }
+      return { entries: total.n, bytes: total.bytes, byKind };
+    },
+    // 超容量按最近最少使用淘汰（last_access 最旧先删）
+    cachePrune(maxEntries, maxBytes) {
+      let removed = 0;
+      for (;;) {
+        const s = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes FROM data_cache').get();
+        if (s.n <= maxEntries && s.bytes <= maxBytes) break;
+        const excess = Math.max(s.n - maxEntries, 1);
+        const batch = Math.min(50, excess);
+        const r = db.prepare(
+          'DELETE FROM data_cache WHERE key IN (SELECT key FROM data_cache ORDER BY last_access ASC LIMIT ?)')
+          .run(batch);
+        if (!r.changes) break;
+        removed += r.changes;
+      }
+      return removed;
     },
     close() { try { db.close(); } catch {} },
   };
