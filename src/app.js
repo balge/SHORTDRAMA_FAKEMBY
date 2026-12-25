@@ -457,7 +457,7 @@ function createApp(opts = {}) {
         }
         const buf = await sharp(normalized)
           .resize({ width: Math.min(bucket, meta.width || bucket), withoutEnlargement: true })
-          .jpeg({ quality: 78 }).toBuffer();
+          .jpeg({ quality: 75 }).toBuffer();
         return { buf, ct: 'image/jpeg' };
       } catch {
         return img.ct === 'image/heic' ? null : { buf: img.buf, ct: img.ct };
@@ -1045,7 +1045,18 @@ function createApp(opts = {}) {
     return item;
   }
 
-  return { server, store, runtime, updater, cache, imageStore, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
+  // 启动预热首页：库封面+前几个库列表海报先生成落盘，用户打开首页直接命中
+  async function warmHomepage() {
+    const libs = enabledLibraries();
+    prewarmLibCovers(libs);
+    for (const lib of libs.slice(0, 4)) {
+      try {
+        const { items } = await listItems(lib, 0, 24);
+        prewarmPosters(items.map(it => E.posterOf(it)));
+      } catch {}
+    }
+  }
+  return { server, store, runtime, updater, cache, imageStore, warmHomepage, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
 }
 
 module.exports = { createApp, VERSION, DEFAULT_BUNDLE_CONFIG };

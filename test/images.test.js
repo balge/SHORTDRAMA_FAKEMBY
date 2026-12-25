@@ -9,7 +9,7 @@ const path = require('path');
 const { bucketWidth, ImageStore, sendImage } = require('../src/images');
 
 test('宽度分档归一', () => {
-  assert.equal(bucketWidth(400), 480);
+  assert.equal(bucketWidth(400), 400);
   assert.equal(bucketWidth(401), 480);
   assert.equal(bucketWidth(480), 480);
   assert.equal(bucketWidth(481), 640);

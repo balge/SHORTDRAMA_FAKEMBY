@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const WIDTH_TIERS = [240, 360, 480, 640, 800, 1080, 1280, 1600, 1920];
+const WIDTH_TIERS = [240, 320, 400, 480, 640, 800, 1080, 1280, 1600, 1920];
 function bucketWidth(want, fallback = 480) {
   const w = Number(want) || fallback;
   for (const t of WIDTH_TIERS) if (w <= t) return t;
