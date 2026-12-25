@@ -10,7 +10,7 @@ const path = require('path');
 const { openStore } = require('./store');
 const E = require('./emby');
 const { panelHtml } = require('./panel');
-const { placeholderSvg, placeholderTag } = require('./cover');
+const { placeholderSvg, placeholderTag, bookshelfSvg, bookshelfTag } = require('./cover');
 const { BundleUpdater } = require('./bundle-updater');
 
 let presets = { buildLibraries: () => [], genreOptionsOf: () => [] };
@@ -51,7 +51,7 @@ function createApp(opts = {}) {
   const listCache = new Map();   // key -> {at, items}
   const detailCache = new Map(); // seriesId -> {at, detail}
   const streamSources = new Map(); // sourceId -> {url, headers, at}
-  const libCoverCache = new Map(); // libId -> {at, url}（url 为空表示暂无海报，用生成图）
+  const libCoverCache = new Map(); // libId -> {at, urls, svg}（书架封面海报与生成图缓存）
   const libCoverInflight = new Map();
   const LIST_TTL = 5 * 60000, DETAIL_TTL = 10 * 60000;
   const COVER_TTL = 6 * 3600000, COVER_RETRY_TTL = 10 * 60000;
@@ -159,34 +159,32 @@ function createApp(opts = {}) {
       }
       if (items.length < 5) break;
     }
-    // 顺手记库封面：第一页第一部有海报的剧（无筛选条件时）
+    // 顺手记库封面海报：第一页前三部有海报的剧（无筛选条件时），立在书架上
     if (start === 0 && !Object.keys(extraParams).length) {
-      const first = out.find(it => E.posterOf(it));
-      if (first) libCoverCache.set(lib.id, { at: Date.now(), url: E.posterOf(first) });
+      const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 3);
+      if (urls.length) libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
     }
     return { total: out.length, items: out.slice(start, start + limit) };
   }
-  // 库封面：优先库内第一部剧海报（缓存 6 小时），无海报/平台不可达回退生成图
+  // 库封面：书架风格生成图（库名铭牌+书脊+海报立架上，缓存 6 小时）
   function libCoverTag(lib) {
     const hit = libCoverCache.get(lib.id);
-    if (hit && hit.url) return crypto.createHash('sha1').update(hit.url).digest('hex').slice(0, 12);
-    return placeholderTag(lib.name, lib.platform);
+    return bookshelfTag(lib.name, lib.platform, (hit && hit.urls) || []);
   }
   function refreshLibCover(lib) {
     const hit = libCoverCache.get(lib.id);
-    const ttl = hit && hit.url ? COVER_TTL : COVER_RETRY_TTL;
-    if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.url || '');
+    const ttl = hit && hit.urls && hit.urls.length ? COVER_TTL : COVER_RETRY_TTL;
+    if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.urls || []);
     if (libCoverInflight.has(lib.id)) return libCoverInflight.get(lib.id);
     const job = (async () => {
       try {
         const items = await callList(lib, 1);
-        const first = items.find(it => E.posterOf(it));
-        const url = first ? E.posterOf(first) : '';
-        libCoverCache.set(lib.id, { at: Date.now(), url });
-        return url;
+        const urls = [...new Set(items.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 3);
+        libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
+        return urls;
       } catch {
-        if (!hit) libCoverCache.set(lib.id, { at: Date.now(), url: '' });
-        return (hit && hit.url) || '';
+        if (!hit) libCoverCache.set(lib.id, { at: Date.now(), urls: [], svg: '' });
+        return (hit && hit.urls) || [];
       } finally { libCoverInflight.delete(lib.id); }
     })();
     libCoverInflight.set(lib.id, job);
@@ -349,32 +347,59 @@ function createApp(opts = {}) {
     res.end(svg);
   }
 
-  // 成功返回 true；失败返回 false 且不写响应，调用方回退生成图（不返回破图）
-  async function proxyImage(res, url) {
+  // 抓远程图片（SSRF 防护）；失败返回 null
+  async function fetchImage(url, maxBytes = 10 * 1024 * 1024) {
     let u;
-    try { u = new URL(url); } catch { return false; }
-    if (!/^https?:$/.test(u.protocol)) return false;
+    try { u = new URL(url); } catch { return null; }
+    if (!/^https?:$/.test(u.protocol)) return null;
     const host = u.hostname.toLowerCase();
     const isPrivate = h => h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') ||
       /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(h) || h === '::1';
-    if (isPrivate(host)) return false;
+    if (isPrivate(host)) return null;
     if (!net.isIP(host)) {
       try {
         const addrs = await dns.lookup(host, { all: true });
-        if (addrs.some(a => isPrivate(a.address))) return false;
-      } catch { return false; }
+        if (addrs.some(a => isPrivate(a.address))) return null;
+      } catch { return null; }
     }
     try {
       const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000), redirect: 'follow' });
       const ct = r.headers.get('content-type') || '';
-      if (!r.ok || !/^image\//i.test(ct)) return false;
+      if (!r.ok || !/^image\//i.test(ct)) return null;
       const buf = Buffer.from(await r.arrayBuffer());
-      if (buf.length > 10 * 1024 * 1024) return false;
-      res.writeHead(200, { 'content-type': ct, 'content-length': buf.length, 'cache-control': 'public, max-age=86400' });
-      res.end(buf);
-      return true;
-    } catch { return false; }
+      if (buf.length > maxBytes) return null;
+      return { buf, ct };
+    } catch { return null; }
+  }
+  // 成功返回 true；失败返回 false 且不写响应，调用方回退生成图（不返回破图）
+  async function proxyImage(res, url) {
+    const img = await fetchImage(url);
+    if (!img) return false;
+    res.writeHead(200, { 'content-type': img.ct, 'content-length': img.buf.length, 'cache-control': 'public, max-age=86400' });
+    res.end(img.buf);
+    return true;
+  }
+  // 书架库封面 SVG：海报抓取后 data URI 内嵌立在架上，整图缓存
+  async function libBookshelfSvg(lib) {
+    const hit = libCoverCache.get(lib.id);
+    if (hit && hit.svg && Date.now() - hit.at < COVER_TTL) return hit.svg;
+    let urls = (hit && hit.urls) || [];
+    if (!urls.length) {
+      urls = await Promise.race([
+        refreshLibCover(lib),
+        new Promise(r => setTimeout(() => r([]), 8000)),
+      ]).catch(() => []);
+    }
+    const posters = [];
+    for (const url of urls.slice(0, 3)) {
+      const img = await fetchImage(url, 2 * 1024 * 1024);
+      posters.push(img ? `data:${img.ct};base64,${img.buf.toString('base64')}` : '');
+    }
+    const svg = bookshelfSvg(lib.name, lib.platform, posters);
+    const cur = libCoverCache.get(lib.id) || { urls };
+    libCoverCache.set(lib.id, { ...cur, at: Date.now(), urls, svg });
+    return svg;
   }
 
   async function proxyStream(req, res, source) {
@@ -679,18 +704,16 @@ function createApp(opts = {}) {
       return item ? send(res, 200, item) : send(res, 404, { error: 'not found' });
     }
     if ((m = /^\/Items\/([^/]+)\/Images\/(Primary|Backdrop)(?:\/\d+)?$/.exec(p))) {
-      // 媒体库封面：第一部剧海报（缓存），取不到回退生成图
+      // 媒体库封面：书架风格生成图（海报立架上，整图缓存）
       const lib = libraryById(m[1]);
       if (lib) {
-        let url = (libCoverCache.get(lib.id) || {}).url || '';
-        if (!url) {
-          url = await Promise.race([
-            refreshLibCover(lib),
-            new Promise(r => setTimeout(() => r(''), 8000)),
-          ]).catch(() => '');
-        }
-        if (url && await proxyImage(res, url)) return;
-        return sendPlaceholder(res, lib.name, lib.platform);
+        const svg = await libBookshelfSvg(lib);
+        res.writeHead(200, {
+          'content-type': 'image/svg+xml; charset=utf-8',
+          'content-length': Buffer.byteLength(svg),
+          'cache-control': 'public, max-age=86400',
+        });
+        return res.end(svg);
       }
       // 题材封面：生成图
       if (m[1].startsWith('sd-genre-')) {

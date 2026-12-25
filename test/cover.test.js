@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createApp } = require('../src/app');
-const { placeholderSvg, placeholderTag } = require('../src/cover');
+const { placeholderSvg, placeholderTag, bookshelfSvg, bookshelfTag } = require('../src/cover');
 
 let base, app, token, userId, tmp;
 before(async () => {
@@ -42,6 +42,19 @@ test('生成图：竖版 SVG、转义、tag 稳定', () => {
   assert.ok(!svg.includes('<漫剧>'));
   assert.equal(placeholderTag('红果漫剧', '红果'), placeholderTag('红果漫剧', '红果'));
   assert.notEqual(placeholderTag('红果漫剧', '红果'), placeholderTag('抖音真人剧', '抖音'));
+});
+
+test('书架封面：库名铭牌、书脊、海报内嵌、tag 随海报变', () => {
+  const svg = bookshelfSvg('红果漫剧', '红果', ['data:image/jpeg;base64,AAAA']);
+  assert.ok(svg.includes('红果漫剧'));
+  assert.ok(svg.includes('红果 · 短剧'));
+  assert.ok(svg.includes('<image'));
+  assert.ok(svg.includes('data:image/jpeg;base64,AAAA'));
+  assert.ok((svg.match(/<rect/g) || []).length > 40, '书脊数量不足');
+  const bare = bookshelfSvg('红果漫剧', '红果', []);
+  assert.ok(!bare.includes('<image'));
+  assert.notEqual(bookshelfTag('红果漫剧', '红果', ['a']), bookshelfTag('红果漫剧', '红果', ['b']));
+  assert.equal(bookshelfSvg('红果漫剧', '红果', []), bare, '同库生成图应确定一致');
 });
 
 test('Views 库条目带 Primary tag，库封面图片 200', async () => {
