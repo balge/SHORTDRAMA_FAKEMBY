@@ -44,15 +44,19 @@ test('生成图：竖版 SVG、转义、tag 稳定', () => {
   assert.notEqual(placeholderTag('红果漫剧', '红果'), placeholderTag('抖音真人剧', '抖音'));
 });
 
-test('书架封面：库名铭牌、书脊、海报内嵌、tag 随海报变', () => {
-  const svg = bookshelfSvg('红果漫剧', '红果', ['data:image/jpeg;base64,AAAA']);
+test('书架封面 style_shelf_1：1920×1080 虚化底+黑遮罩+左上标题+底栏五海报', () => {
+  const posters = Array.from({ length: 5 }, (_, i) => 'data:image/jpeg;base64,AAAA' + i);
+  const svg = bookshelfSvg('红果漫剧', '红果', posters);
+  assert.ok(svg.includes('width="1920" height="1080"'));
+  assert.ok(svg.includes('feGaussianBlur'));
+  assert.ok(svg.includes('opacity="0.3"'));
   assert.ok(svg.includes('红果漫剧'));
-  assert.ok(svg.includes('红果 · 短剧'));
-  assert.ok(svg.includes('<image'));
-  assert.ok(svg.includes('data:image/jpeg;base64,AAAA'));
-  assert.ok((svg.match(/<rect/g) || []).length > 40, '书脊数量不足');
+  assert.ok(svg.includes('SHORT DRAMA'));
+  assert.equal((svg.match(/clipPath/g) || []).length, 10); // 五格圆角裁剪（开闭各一）
+  for (const p of posters) assert.ok(svg.includes(p));
   const bare = bookshelfSvg('红果漫剧', '红果', []);
   assert.ok(!bare.includes('<image'));
+  assert.ok(bare.includes('红果漫剧'));
   assert.notEqual(bookshelfTag('红果漫剧', '红果', ['a']), bookshelfTag('红果漫剧', '红果', ['b']));
   assert.equal(bookshelfSvg('红果漫剧', '红果', []), bare, '同库生成图应确定一致');
 });
