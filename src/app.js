@@ -161,7 +161,7 @@ function createApp(opts = {}) {
     }
     // 顺手记库封面海报：第一页前五部有海报的剧（无筛选条件时），立在书架上
     if (start === 0 && !Object.keys(extraParams).length) {
-      const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 5);
+      const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 8);
       if (urls.length) libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
     }
     return { total: out.length, items: out.slice(start, start + limit) };
@@ -179,7 +179,7 @@ function createApp(opts = {}) {
     const job = (async () => {
       try {
         const items = await callList(lib, 1);
-        const urls = [...new Set(items.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 5);
+        const urls = [...new Set(items.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 8);
         libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
         return urls;
       } catch {
@@ -392,9 +392,10 @@ function createApp(opts = {}) {
       ]).catch(() => []);
     }
     const posters = [];
-    for (const url of urls.slice(0, 5)) {
-      const img = await fetchImage(url, 2 * 1024 * 1024);
-      posters.push(img ? `data:${img.ct};base64,${img.buf.toString('base64')}` : '');
+    for (const url of urls) {
+      if (posters.length >= 5) break;
+      const img = await fetchImage(url, 350 * 1024); // 限单张大小，避免整图过大
+      if (img) posters.push(`data:${img.ct};base64,${img.buf.toString('base64')}`);
     }
     const svg = bookshelfSvg(lib.name, lib.platform, posters);
     const cur = libCoverCache.get(lib.id) || { urls };
