@@ -419,15 +419,21 @@ function createApp(opts = {}) {
         new Promise(r => setTimeout(() => r([]), 8000)),
       ]).catch(() => []);
     }
-    const posters = [];
-    for (const url of urls) {
-      if (posters.length >= 5) break;
-      const img = await fetchImage(url, 350 * 1024); // 限单张大小，避免整图过大
-      if (img) posters.push(`data:${img.ct};base64,${img.buf.toString('base64')}`);
+    // 生成图落盘缓存（key 含库名/海报 tag，改名或换海报自动失效），重启后面板封面秒出
+    const svgKey = 'cover-svg:' + lib.id + ':' + bookshelfTag(lib.name, lib.platform, urls);
+    const savedSvg = cache.peek(svgKey);
+    if (savedSvg && savedSvg.fresh && typeof savedSvg.value === 'string') {
+      libCoverCache.set(lib.id, { at: savedSvg.updatedAt, urls, svg: savedSvg.value });
+      return savedSvg.value;
     }
+    // 海报并行抓取（限单张大小，避免整图过大），取前五张成功的立架
+    const fetched = await Promise.all(urls.map(url => fetchImage(url, 350 * 1024).catch(() => null)));
+    const posters = fetched.filter(Boolean).slice(0, 5)
+      .map(img => `data:${img.ct};base64,${img.buf.toString('base64')}`);
     const svg = bookshelfSvg(lib.name, lib.platform, posters);
     const cur = libCoverCache.get(lib.id) || { urls };
     libCoverCache.set(lib.id, { ...cur, at: Date.now(), urls, svg });
+    cache.put(svgKey, 'cover', svg, COVER_TTL);
     return svg;
   }
 
