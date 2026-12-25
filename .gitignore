@@ -1,5 +1,11 @@
-data/
-.env
-*.log
-*.pid
 node_modules/
+data/
+*.db
+.env
+bundle-out/
+*.enc
+bundle.md5
+manifest.json
+modules-local/
+*.log
+.DS_Store

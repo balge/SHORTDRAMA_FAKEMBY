@@ -1,0 +1,130 @@
+'use strict';
+const { test, before, after } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { createApp } = require('../src/app');
+
+let base, app, token, userId, tmp;
+before(async () => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sdf-e2e-'));
+  const moduleDir = path.join(tmp, 'modules');
+  fs.mkdirSync(moduleDir);
+  fs.copyFileSync(path.join(__dirname, 'fixtures/fixture-module.js'), path.join(moduleDir, 'fixture.js'));
+  app = createApp({ dataDir: path.join(tmp, 'data'), panelPassword: 'panel-pw', moduleDir, serverName: '测试短剧' });
+  await new Promise(r => app.server.listen(0, '127.0.0.1', r));
+  base = 'http://127.0.0.1:' + app.server.address().port;
+});
+after(() => { app.server.close(); app.store.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+
+async function req(p, opts = {}) {
+  const r = await fetch(base + p, {
+    ...opts,
+    headers: { 'content-type': 'application/json', ...(token ? { 'x-emby-token': token } : {}), ...(opts.headers || {}) },
+    redirect: 'manual',
+  });
+  const text = await r.text();
+  let body; try { body = JSON.parse(text); } catch { body = text; }
+  return { status: r.status, body, headers: r.headers };
+}
+
+test('System/Info/Public 与未登录拦截', async () => {
+  const info = await req('/System/Info/Public');
+  assert.equal(info.status, 200);
+  assert.equal(info.body.ServerName, '测试短剧');
+  const denied = await req('/Users/x/Views');
+  assert.equal(denied.status, 401);
+});
+
+test('面板登录建账号 + Emby 登录', async () => {
+  const login = await req('/panel/api/login', { method: 'POST', body: JSON.stringify({ password: 'panel-pw' }) });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get('set-cookie');
+  assert.ok(cookie.includes('sdf_panel='));
+  const created = await req('/panel/api/users', {
+    method: 'POST', headers: { cookie }, body: JSON.stringify({ username: 'alice', password: 'pw123456' }),
+  });
+  assert.equal(created.status, 200);
+  const auth = await req('/Users/AuthenticateByName', {
+    method: 'POST', body: JSON.stringify({ Username: 'alice', Pw: 'pw123456' }),
+  });
+  assert.equal(auth.status, 200);
+  token = auth.body.AccessToken;
+  userId = auth.body.User.Id;
+  assert.ok(token.startsWith('sess_'));
+});
+
+test('Views 含预置库且不含日历', async () => {
+  const views = await req('/Users/' + userId + '/Views');
+  assert.equal(views.status, 200);
+  const names = views.body.Items.map(i => i.Name);
+  assert.ok(names.length >= 1, names.join(','));
+  assert.ok(!names.some(n => n.includes('日历')));
+});
+
+test('库列表/Genres 筛选/详情/120集/付费集', async () => {
+  const views = await req('/Users/' + userId + '/Views');
+  const lib = views.body.Items[0];
+  const list = await req('/Users/' + userId + '/Items?ParentId=' + lib.Id + '&Limit=50');
+  assert.equal(list.status, 200);
+  assert.ok(list.body.Items.length >= 3);
+  const first = list.body.Items.find(i => i.Name === '万妖图录传');
+  assert.ok(first);
+
+  const genres = await req('/Genres?ParentId=' + lib.Id);
+  assert.equal(genres.status, 200);
+  const xuanhuan = genres.body.Items.find(g => g.Name === '玄幻');
+  if (xuanhuan) {
+    const filtered = await req('/Users/' + userId + '/Items?ParentId=' + lib.Id + '&GenreIds=' + xuanhuan.Id);
+    assert.ok(filtered.body.Items.every(i => i.Name.includes('万妖')));
+    assert.ok(filtered.body.Items.length >= 2);
+  }
+
+  const detail = await req('/Users/' + userId + '/Items/' + first.Id);
+  assert.equal(detail.body.ChildCount, 120);
+  const seasons = await req('/Shows/' + first.Id + '/Seasons');
+  assert.equal(seasons.body.Items[0].Name, '第 1 季');
+  const eps = await req('/Shows/' + first.Id + '/Episodes?Limit=200');
+  assert.equal(eps.body.TotalRecordCount, 120);
+  assert.equal(eps.body.Items.length, 120);
+  assert.ok(eps.body.Items[119].Name.includes('付费'));
+  globalThis._first = first;
+  globalThis._ep1 = eps.body.Items[0];
+});
+
+test('聚合搜索精确优先多季排序与无结果', async () => {
+  const r = await req('/Users/' + userId + '/Items?SearchTerm=' + encodeURIComponent('万妖图录传'));
+  assert.equal(r.body.Items[0].Name, '万妖图录传');
+  assert.equal(r.body.Items[1].Name, '万妖图录传第二季');
+  assert.ok(r.body.Items[0].Overview.includes('来源'));
+  const none = await req('/Users/' + userId + '/Items?SearchTerm=' + encodeURIComponent('不存在的剧xyz'));
+  assert.equal(none.body.Items.length, 0);
+  const hints = await req('/Search/Hints?SearchTerm=' + encodeURIComponent('都市逆袭王'));
+  assert.equal(hints.body.SearchHints[0].Name, '都市逆袭王');
+});
+
+test('PlaybackInfo 与 stream 302', async () => {
+  const ep = globalThis._ep1;
+  const info = await req('/Items/' + ep.Id + '/PlaybackInfo', { method: 'POST', body: '{}' });
+  assert.equal(info.status, 200);
+  assert.equal(info.body.MediaSources.length, 1);
+  assert.equal(info.body.MediaSources[0].Container, 'mp4');
+  const stream = await req('/Videos/' + ep.Id + '/stream?MediaSourceId=' + info.body.MediaSources[0].Id);
+  assert.equal(stream.status, 302);
+  assert.ok(stream.headers.get('location').endsWith('/ep1.mp4'));
+});
+
+test('进度/收藏/已看/Resume/NextUp', async () => {
+  const ep = globalThis._ep1;
+  await req('/Sessions/Playing/Progress', { method: 'POST', body: JSON.stringify({ ItemId: ep.Id, PositionTicks: 300000000, RunTimeTicks: 600000000 }) });
+  const fav = await req('/Users/' + userId + '/FavoriteItems/' + ep.Id, { method: 'POST', body: '{}' });
+  assert.equal(fav.body.IsFavorite, true);
+  const resume = await req('/Users/' + userId + '/Items/Resume');
+  assert.ok(resume.body.Items.length >= 1);
+  const next = await req('/Shows/NextUp');
+  assert.ok(next.body.Items.length >= 1);
+  assert.equal(next.body.Items[0].IndexNumber, 2);
+  const played = await req('/Users/' + userId + '/PlayedItems/' + ep.Id, { method: 'POST', body: '{}' });
+  assert.equal(played.body.Played, true);
+});

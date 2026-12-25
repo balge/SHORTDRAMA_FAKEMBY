@@ -1,0 +1,726 @@
+'use strict';
+// 短剧专用假 Emby 主服务。Emby API 形态参考 MakkaPakka518/FAKEMBY（MIT），数据源换成短剧模块运行时。
+const http = require('http');
+const https = require('https');
+const dns = require('dns').promises;
+const net = require('net');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { openStore } = require('./store');
+const E = require('./emby');
+const { panelHtml } = require('./panel');
+const { BundleUpdater } = require('./bundle-updater');
+
+let presets = { buildLibraries: () => [], genreOptionsOf: () => [] };
+let searchLib = { mergeSearchResults: (kw, per) => per.flatMap(p => p.items.map(i => ({ ...i, platform: p.platform }))) };
+try { presets = require('./presets'); } catch {}
+try { searchLib = require('./search'); } catch {}
+
+const VERSION = (() => { try { return require('../package.json').version; } catch { return '0.1.0'; } })();
+const SKIP_ENTRY = /danmu|弹幕|calendar|日历|upcoming|待播|diagnostic|诊断|log|日志|stream|播放资源|search|搜索/i;
+
+function createApp(opts = {}) {
+  const dataDir = opts.dataDir || process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+  const serverName = opts.serverName || process.env.SERVER_NAME || '短剧';
+  const panelPassword = opts.panelPassword ?? process.env.PANEL_PASSWORD ?? '';
+  const secret = opts.secret || process.env.TOKEN_SECRET || ('sdf:' + panelPassword + ':' + serverName);
+  const serverId = crypto.createHash('md5').update('shortdrama-fakemby:' + serverName).digest('hex');
+  const store = openStore(dataDir);
+  const { WidgetRuntime } = require('./runtime');
+  const runtime = new WidgetRuntime({ dataDir });
+  const listCache = new Map();   // key -> {at, items}
+  const detailCache = new Map(); // seriesId -> {at, detail}
+  const streamSources = new Map(); // sourceId -> {url, headers, at}
+  const LIST_TTL = 5 * 60000, DETAIL_TTL = 10 * 60000;
+
+  // 本地明文模块目录（开发/自备模块；生产走加密包）
+  const moduleDir = opts.moduleDir || process.env.MODULE_DIR || '';
+  if (moduleDir && fs.existsSync(moduleDir)) {
+    for (const f of fs.readdirSync(moduleDir).filter(f => f.endsWith('.js')).sort()) {
+      try { runtime.loadFile(path.join(moduleDir, f)); }
+      catch (e) { console.error('[module] 加载失败', f, e.message); }
+    }
+  }
+  if (process.env.EMBY_USERNAME && process.env.EMBY_PASSWORD && !store.findUser(process.env.EMBY_USERNAME)) {
+    try { store.createUser(process.env.EMBY_USERNAME, process.env.EMBY_PASSWORD); } catch {}
+  }
+
+  const getBundleConfig = () => {
+    const saved = store.configGet('bundleConfig', {});
+    return {
+      bundleMd5Url: saved.bundleMd5Url || process.env.BUNDLE_MD5_URL || '',
+      bundleEncUrl: saved.bundleEncUrl || process.env.BUNDLE_ENC_URL || '',
+      decryptUrl: saved.decryptUrl || process.env.DECRYPT_URL || '',
+    };
+  };
+  const updater = new BundleUpdater({
+    runtime, store, getConfig: getBundleConfig,
+    createRuntime: () => new WidgetRuntime({ dataDir: path.join(dataDir, 'shadow') }),
+  });
+
+  // ---------- 库 ----------
+  function platformOf(meta) {
+    const t = String(meta.title || meta.id || '');
+    for (const name of ['红果', '抖音', '火龙', '七猫', '喜番', '河马', '好看', '围观', '星芽']) {
+      if (t.includes(name)) return name;
+    }
+    return t.replace(/短剧|漫剧/g, '') || meta.id;
+  }
+  function candidateLibraries() {
+    const metas = runtime.list();
+    const presetLibs = presets.buildLibraries(metas.map(m => ({
+      id: m.id, title: m.title, modules: m.modules,
+    }))) || [];
+    const presetKeys = new Set(presetLibs.map(l => l.key));
+    const libs = presetLibs.map(l => ({ ...l, enabled: l.enabled !== false }));
+    // 未预置入口也列为候选（默认关），面板可勾选；弹幕/日历/待播/诊断不列
+    // 没有任何预置库的模块（如自备模块）默认启用其第一个入口，避免装上没库
+    const presetWidgets = new Set(presetLibs.map(l => l.widgetId));
+    for (const m of metas) {
+      let firstCandidate = true;
+      for (const entry of m.modules || []) {
+        if (!entry.functionName || SKIP_ENTRY.test([entry.id, entry.title, entry.functionName].join(' '))) continue;
+        const key = m.id + '|' + (entry.id || entry.functionName);
+        if (libs.some(l => l.widgetId === m.id && l.functionName === entry.functionName &&
+            JSON.stringify(l.params || {}) === JSON.stringify(entryFixedParams(entry)))) continue;
+        libs.push({
+          key, name: platformOf(m) + '·' + (entry.title || entry.functionName),
+          widgetId: m.id, platform: platformOf(m), functionName: entry.functionName,
+          entryTitle: entry.title || entry.functionName, params: entryFixedParams(entry),
+          enabled: !presetWidgets.has(m.id) && firstCandidate, sort: 900,
+        });
+        firstCandidate = false;
+      }
+    }
+    const overrides = store.configGet('libraryOverrides', {});
+    for (const l of libs) {
+      l.entryTitle = l.entryTitle || l.name;
+      l.sort = l.sort ?? 100;
+      const o = overrides[l.key];
+      if (o) { if (o.enabled !== undefined) l.enabled = !!o.enabled; if (o.name) l.name = o.name; if (o.sort !== undefined) l.sort = Number(o.sort); }
+      l.id = E.libraryId(l.key);
+    }
+    return libs.sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name, 'zh'));
+  }
+  function entryFixedParams(entry) {
+    const out = {};
+    for (const p of entry.params || []) {
+      if (p.default !== undefined) out[p.name] = p.default;
+      else if (p.value !== undefined && p.value !== '') out[p.name] = p.value;
+    }
+    return out;
+  }
+  const enabledLibraries = () => candidateLibraries().filter(l => l.enabled);
+  const libraryById = id => candidateLibraries().find(l => l.id === id);
+
+  // ---------- 模块调用 ----------
+  async function callList(lib, page, extraParams = {}) {
+    const key = lib.key + '|' + page + '|' + JSON.stringify(extraParams);
+    const hit = listCache.get(key);
+    if (hit && Date.now() - hit.at < LIST_TTL) return hit.items;
+    const result = await runtime.invoke(lib.widgetId, lib.functionName,
+      { ...(lib.params || {}), ...extraParams, page }, { timeoutMs: 60000 });
+    const items = Array.isArray(result) ? result : [];
+    listCache.set(key, { at: Date.now(), items });
+    return items;
+  }
+  async function listItems(lib, start, limit, extraParams = {}) {
+    const out = []; const seen = new Set();
+    for (let page = 1; page <= 6 && out.length < start + limit; page++) {
+      const items = await callList(lib, page, extraParams);
+      if (!items.length) break;
+      for (const it of items) {
+        const link = it.link || it.id;
+        if (!link || seen.has(link)) continue;
+        seen.add(link); out.push(it);
+      }
+      if (items.length < 5) break;
+    }
+    return { total: out.length, items: out.slice(start, start + limit) };
+  }
+  function registerSeries(lib, item) {
+    const link = String(item.link || item.id);
+    const id = E.seriesId(lib.widgetId, link);
+    store.putItem({
+      id, kind: 'series', widgetId: lib.widgetId, platform: lib.platform, link,
+      title: item.title || item.name,
+      meta: { poster: E.posterOf(item), backdrop: E.backdropOf(item), item },
+    });
+    return { id, widgetId: lib.widgetId, platform: lib.platform, link, libraryId: lib.id };
+  }
+  async function loadDetail(rec) {
+    const hit = detailCache.get(rec.id);
+    if (hit && Date.now() - hit.at < DETAIL_TTL) return hit.detail;
+    const detail = await runtime.invoke(rec.widgetId, 'loadDetail', rec.link, { timeoutMs: 60000 });
+    const d = detail && typeof detail === 'object' ? detail : {};
+    detailCache.set(rec.id, { at: Date.now(), detail: d });
+    // 注册分集条目，进度/收藏/续播靠它
+    (d.episodeItems || []).forEach((ep, i) => {
+      const item = E.episodeItem(rec, d, ep, i, ctxFor(null));
+      store.putItem({
+        id: item._ep.id, kind: 'episode', widgetId: rec.widgetId, platform: rec.platform,
+        link: rec.link, parentId: rec.id, epIndex: i, epNumber: item._ep.epNumber,
+        epLink: item._ep.epLink, title: item.Name,
+        meta: { poster: E.posterOf(ep) || E.posterOf(d), seriesTitle: d.title },
+      });
+    });
+    return d;
+  }
+  async function loadStreams(rec, epRec) {
+    let epLink = rec.link, epNumber = 1;
+    if (epRec) { epLink = epRec.epLink || rec.link; epNumber = epRec.epNumber || 1; }
+    let result;
+    try {
+      result = await runtime.invoke(rec.widgetId, 'loadResource',
+        { link: epLink, id: epLink, episode: epNumber, episodeNumber: epNumber }, { timeoutMs: 60000 });
+    } catch (e) {
+      result = await runtime.invoke(rec.widgetId, 'loadResource', epLink, { timeoutMs: 60000 });
+    }
+    const arr = Array.isArray(result) ? result : (result && result.url ? [result] : []);
+    return arr.filter(s => s && s.url).map(s => {
+      const url = String(s.url);
+      const dataMatch = /^(?:async:)?data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
+      if (dataMatch) {
+        const body = dataMatch[2]
+          ? Buffer.from(dataMatch[3], 'base64')
+          : Buffer.from(decodeURIComponent(dataMatch[3]), 'utf8');
+        return { name: s.name || '线路', url, headers: {}, dataBody: body,
+          dataContentType: dataMatch[1] || 'application/vnd.apple.mpegurl' };
+      }
+      return { name: s.name || '线路', url,
+        headers: { ...(s.customHeaders || {}), ...(s.headers || {}) } };
+    });
+  }
+  async function aggregateSearch(keyword) {
+    const widgets = [...new Map(enabledLibraries().map(l => [l.widgetId, l])).values()];
+    const perPlatform = await Promise.all(widgets.map(async lib => {
+      const meta = runtime.get(lib.widgetId);
+      const fn = meta && meta.meta.search && meta.meta.search.functionName;
+      if (!fn) return { platform: lib.platform, widgetId: lib.widgetId, items: [] };
+      try {
+        const r = await runtime.invoke(lib.widgetId, fn,
+          { keyword, page: 1 }, { timeoutMs: 45000 });
+        return { platform: lib.platform, widgetId: lib.widgetId, items: Array.isArray(r) ? r : [] };
+      } catch { return { platform: lib.platform, widgetId: lib.widgetId, items: [] }; }
+    }));
+    const merged = searchLib.mergeSearchResults(keyword, perPlatform);
+    return merged.map(it => {
+      const src = perPlatform.find(p => p.platform === it.platform) || perPlatform[0];
+      const lib = { widgetId: it.widgetId || (src && src.widgetId), platform: it.platform, id: undefined };
+      const rec = registerSeries(lib, it);
+      return { item: it, rec };
+    }).filter(x => x.rec.widgetId);
+  }
+
+  function ctxFor(req, userId) {
+    const host = (req && req.headers.host) || '127.0.0.1';
+    return { serverId, serverUrl: 'http://' + host, store, userId };
+  }
+
+  // ---------- HTTP 基础 ----------
+  const loginFailures = new Map();
+  function send(res, code, body, headers = {}) {
+    if (body === null || body === undefined) { res.writeHead(code, headers); return res.end(); }
+    const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+    res.writeHead(code, { 'content-type': Buffer.isBuffer(body) ? 'application/octet-stream' : 'application/json; charset=utf-8', ...headers });
+    res.end(data);
+  }
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = []; let size = 0;
+      req.on('data', c => { size += c.length; if (size > 2 * 1024 * 1024) reject(new Error('body too large')); else chunks.push(c); });
+      req.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        if (!text) return resolve({});
+        try { resolve(JSON.parse(text)); }
+        catch { resolve(Object.fromEntries(new URLSearchParams(text))); }
+      });
+      req.on('error', reject);
+    });
+  }
+  function tokenOf(req, url) {
+    const auth = String(req.headers.authorization || '');
+    const m = /Token="([^"]+)"/.exec(auth) || /Bearer\s+(.+)/i.exec(auth);
+    return req.headers['x-emby-token'] || (m && m[1]) || url.searchParams.get('api_key') || '';
+  }
+  function panelAuthed(req) {
+    if (!panelPassword) return false;
+    const cookie = String(req.headers.cookie || '');
+    const m = /sdf_panel=([^;]+)/.exec(cookie);
+    if (!m) return false;
+    const expect = crypto.createHmac('sha256', secret).update('panel').digest('hex');
+    return crypto.timingSafeEqual(Buffer.from(m[1].padEnd(expect.length).slice(0, expect.length)), Buffer.from(expect)) && m[1].length === expect.length;
+  }
+  function userObject(u) {
+    return {
+      Name: u.username, ServerId: serverId, Id: u.id, HasPassword: true,
+      Policy: { IsAdministrator: false, IsHidden: false, EnableMediaPlayback: true, EnableContentDownloading: false },
+      Configuration: { PlayDefaultAudioTrack: true, SubtitleMode: 'Default' },
+    };
+  }
+  function viewItem(lib, ctx) {
+    return {
+      Name: lib.name, ServerId: serverId, Id: lib.id, Type: 'CollectionFolder',
+      MediaType: 'Video', IsFolder: true, CollectionType: 'tvshows',
+      ImageTags: {}, UserData: E.userDataOf(store, ctx.userId, lib.id),
+    };
+  }
+
+  async function proxyImage(res, url) {
+    let u;
+    try { u = new URL(url); } catch { return send(res, 404, null); }
+    if (!/^https?:$/.test(u.protocol)) return send(res, 404, null);
+    const host = u.hostname.toLowerCase();
+    const isPrivate = h => h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') ||
+      /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h) || h === '::1';
+    if (isPrivate(host)) return send(res, 404, null);
+    if (!net.isIP(host)) {
+      try {
+        const addrs = await dns.lookup(host, { all: true });
+        if (addrs.some(a => isPrivate(a.address))) return send(res, 404, null);
+      } catch { return send(res, 404, null); }
+    }
+    try {
+      const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000), redirect: 'follow' });
+      const ct = r.headers.get('content-type') || '';
+      if (!r.ok || !/^image\//i.test(ct)) return send(res, 404, null);
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length > 10 * 1024 * 1024) return send(res, 404, null);
+      res.writeHead(200, { 'content-type': ct, 'content-length': buf.length, 'cache-control': 'public, max-age=86400' });
+      res.end(buf);
+    } catch { send(res, 404, null); }
+  }
+
+  async function proxyStream(req, res, source) {
+    const headers = { ...source.headers };
+    if (req.headers.range) headers.range = req.headers.range;
+    const r = await fetch(source.url, { headers, signal: AbortSignal.timeout(30000) });
+    const out = {};
+    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+      if (r.headers.get(h)) out[h] = r.headers.get(h);
+    }
+    res.writeHead(r.status, out);
+    if (!r.body) return res.end();
+    const reader = r.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.write(Buffer.from(value))) await new Promise(rs => res.once('drain', rs));
+    }
+    res.end();
+  }
+
+  // ---------- 路由 ----------
+  const server = http.createServer(async (req, res) => {
+    try { await route(req, res); }
+    catch (e) {
+      console.error('[http]', req.method, req.url, e && e.message);
+      if (!res.headersSent) send(res, 500, { error: String(e && e.message || e) });
+      else res.end();
+    }
+  });
+
+  async function route(req, res) {
+    const url = new URL(req.url, 'http://localhost');
+    let p = decodeURIComponent(url.pathname);
+    if (p.startsWith('/emby/')) p = p.slice(5);
+    else if (p === '/emby') p = '/';
+    const q = url.searchParams;
+    const method = req.method;
+    const ctx0 = ctxFor(req, null);
+
+    // 面板
+    if (p === '/' || p === '/panel') {
+      if (!panelPassword) return send(res, 200, '短剧假 Emby 运行中。设置 PANEL_PASSWORD 后可使用管理面板。', { 'content-type': 'text/plain; charset=utf-8' });
+      return send(res, 200, panelHtml(serverName), { 'content-type': 'text/html; charset=utf-8' });
+    }
+    if (p === '/panel/api/login' && method === 'POST') {
+      const body = await readBody(req);
+      const ip = req.socket.remoteAddress || 'unknown';
+      const fail = loginFailures.get(ip) || { n: 0, until: 0 };
+      if (fail.until > Date.now()) return send(res, 429, { error: '尝试过多，稍后再试' });
+      if (!panelPassword || String(body.password || '') !== panelPassword) {
+        fail.n++; if (fail.n >= 5) { fail.until = Date.now() + 10 * 60000; fail.n = 0; }
+        loginFailures.set(ip, fail);
+        return send(res, 401, { error: '面板密码错误' });
+      }
+      loginFailures.delete(ip);
+      const cookie = crypto.createHmac('sha256', secret).update('panel').digest('hex');
+      return send(res, 200, { ok: true }, { 'set-cookie': 'sdf_panel=' + cookie + '; HttpOnly; Path=/; SameSite=Lax' });
+    }
+    if (p.startsWith('/panel/api/')) {
+      if (!panelAuthed(req)) return send(res, 401, { error: '未登录面板' });
+      if (p === '/panel/api/status') {
+        return send(res, 200, {
+          modules: runtime.list().map(m => ({ id: m.id, title: m.title, version: m.version })),
+          bundle: updater.status(), config: getBundleConfig(),
+          users: store.listUsers(), libraries: candidateLibraries(),
+        });
+      }
+      if (p === '/panel/api/users' && method === 'POST') {
+        const body = await readBody(req);
+        try { return send(res, 200, store.createUser(body.username, body.password)); }
+        catch (e) { return send(res, 400, { error: e.message }); }
+      }
+      const delUser = /^\/panel\/api\/users\/([^/]+)$/.exec(p);
+      if (delUser && method === 'DELETE') return send(res, 200, { ok: store.deleteUser(delUser[1]) });
+      if (p === '/panel/api/libraries' && method === 'POST') {
+        const body = await readBody(req);
+        const overrides = store.configGet('libraryOverrides', {});
+        for (const l of body.libraries || []) overrides[l.key] = { enabled: !!l.enabled, name: l.name, sort: Number(l.sort) };
+        store.configSet('libraryOverrides', overrides);
+        listCache.clear();
+        return send(res, 200, { ok: true });
+      }
+      if (p === '/panel/api/config' && method === 'POST') {
+        const body = await readBody(req);
+        store.configSet('bundleConfig', {
+          bundleMd5Url: String(body.bundleMd5Url || ''), bundleEncUrl: String(body.bundleEncUrl || ''),
+          decryptUrl: String(body.decryptUrl || ''),
+        });
+        return send(res, 200, { ok: true });
+      }
+      if (p === '/panel/api/bundle/check' && method === 'POST') {
+        await readBody(req);
+        const r = await updater.checkAndUpdate({ force: true });
+        listCache.clear(); detailCache.clear();
+        return send(res, 200, r);
+      }
+      if (p === '/panel/api/modules/import' && method === 'POST') {
+        const body = await readBody(req);
+        if (!body.source) return send(res, 400, { error: '缺少 source' });
+        try {
+          const id = runtime.loadSource(String(body.source), { file: body.file || 'panel-import.js' });
+          listCache.clear();
+          return send(res, 200, { ok: true, id });
+        } catch (e) { return send(res, 400, { error: e.message }); }
+      }
+      return send(res, 404, { error: 'not found' });
+    }
+
+    // 公开端点
+    if (p === '/System/Info/Public') {
+      return send(res, 200, {
+        Id: serverId, ServerName: serverName, Version: VERSION,
+        ProductName: 'ShortDrama FakeEmby', OperatingSystem: 'Linux',
+        LocalAddress: ctx0.serverUrl, StartupWizardCompleted: true,
+      });
+    }
+    if (p === '/System/Ping') return send(res, 200, 'Emby Server', { 'content-type': 'text/plain' });
+    if (p === '/Users/Public') return send(res, 200, []);
+    if (p === '/Users/AuthenticateByName' && method === 'POST') {
+      const body = await readBody(req);
+      const user = store.verifyUser(body.Username || body.username, body.Pw || body.Password || body.password);
+      if (!user) return send(res, 401, { error: '用户名或密码错误' });
+      const token = store.createSession(user.id, req.headers['x-emby-device-name'] || '');
+      return send(res, 200, { User: userObject(user), AccessToken: token, ServerId: serverId, SessionInfo: { Id: token.slice(5, 21), UserId: user.id } });
+    }
+
+    // 以下需登录
+    const user = store.userByToken(tokenOf(req, url));
+    if (!user) return send(res, 401, { error: '未登录' });
+    const ctx = ctxFor(req, user.id);
+    let m;
+
+    if (p === '/System/Info') {
+      return send(res, 200, { Id: serverId, ServerName: serverName, Version: VERSION, ProductName: 'ShortDrama FakeEmby', OperatingSystem: 'Linux', StartupWizardCompleted: true });
+    }
+    if (p === '/Users') return send(res, 200, [userObject(user)]);
+    if ((m = /^\/Users\/([^/]+)$/.exec(p))) return send(res, 200, userObject(user));
+    if (/^\/Users\/[^/]+\/Views$/.test(p)) {
+      const items = enabledLibraries().map(l => viewItem(l, ctx));
+      return send(res, 200, { Items: items, TotalRecordCount: items.length });
+    }
+    if (p === '/Library/VirtualFolders' || p === '/Library/MediaFolders') {
+      return send(res, 200, enabledLibraries().map(l => ({ Name: l.name, Locations: [], CollectionType: 'tvshows', ItemId: l.id, LibraryOptions: {} })));
+    }
+    if (p === '/Genres' || /^\/Users\/[^/]+\/Genres$/.test(p)) {
+      const lib = libraryById(q.get('ParentId') || '');
+      if (!lib) return send(res, 200, { Items: [], TotalRecordCount: 0 });
+      const meta = runtime.get(lib.widgetId);
+      const entry = (meta.meta.modules || []).find(e => e.functionName === lib.functionName);
+      let options = entry ? presets.genreOptionsOf(entry) : [];
+      const dyn = options.find(o => o.dynamic);
+      if (dyn) {
+        try {
+          const r = await runtime.invoke(lib.widgetId, dyn.functionName, {}, { timeoutMs: 30000 });
+          const arr = Array.isArray(r) ? r : (r && r.options) || [];
+          options = arr.map(o => typeof o === 'string'
+            ? { name: o, value: o, paramName: dyn.paramName }
+            : { name: o.title || o.name || String(o.value), value: o.value ?? o.id ?? o.title, paramName: dyn.paramName });
+        } catch { options = options.filter(o => !o.dynamic); }
+      }
+      const items = options.filter(o => !o.dynamic && o.name && o.name !== '全部').map(o => ({
+        Name: o.name, ServerId: serverId, Id: E.genreId(o.paramName, o.value), Type: 'Genre',
+        ImageTags: {}, UserData: E.userDataOf(store, user.id, E.genreId(o.paramName, o.value)),
+      }));
+      return send(res, 200, { Items: items, TotalRecordCount: items.length });
+    }
+
+    // Items 列表 / 搜索 / Latest / Resume
+    if ((m = /^\/Users\/([^/]+)\/Items(?:\/(Latest|Resume))?$/.exec(p)) || p === '/Items') {
+      const sub = m && m[2];
+      const start = Math.max(0, Number(q.get('StartIndex') || 0));
+      const limit = Math.min(200, Math.max(1, Number(q.get('Limit') || 50)));
+      if (sub === 'Resume') {
+        const rows = store.listUserData(user.id)
+          .filter(r => Number(r.data.PlaybackPositionTicks || 0) > 0 && !r.data.Played)
+          .slice(0, limit);
+        const items = [];
+        const seenSeries = new Set();
+        for (const r of rows) {
+          const rec = store.getItem(r.itemId);
+          if (!rec) continue;
+          const seriesKey = rec.kind === 'episode' ? rec.parentId : rec.id;
+          if (seenSeries.has(seriesKey)) continue;
+          seenSeries.add(seriesKey);
+          items.push(await itemForRecord(rec, ctx));
+        }
+        return send(res, 200, { Items: items.filter(Boolean), TotalRecordCount: items.length });
+      }
+      const ids = q.get('Ids');
+      if (ids) {
+        const items = [];
+        for (const id of ids.split(',').filter(Boolean)) {
+          const rec = store.getItem(id);
+          if (rec) items.push(await itemForRecord(rec, ctx));
+        }
+        return send(res, 200, { Items: items.filter(Boolean), TotalRecordCount: items.length });
+      }
+      const searchTerm = q.get('SearchTerm');
+      if (searchTerm) {
+        const results = await aggregateSearch(searchTerm);
+        const items = results.slice(start, start + limit)
+          .map(({ item, rec }) => E.seriesItem(item, rec, ctx));
+        return send(res, 200, { Items: items, TotalRecordCount: results.length });
+      }
+      const parentId = q.get('ParentId');
+      const lib = parentId ? libraryById(parentId) : null;
+      if (lib) {
+        const extra = {};
+        const genreIds = q.get('GenreIds');
+        if (genreIds) {
+          for (const gid of genreIds.split(',').filter(Boolean)) {
+            const g = E.parseGenreId(gid);
+            if (g) extra[g.p] = g.v;
+          }
+        }
+        const { total, items } = await listItems(lib, start, limit, extra);
+        return send(res, 200, {
+          Items: items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx)),
+          TotalRecordCount: total,
+        });
+      }
+      if (sub === 'Latest' || !parentId) {
+        // 首页 Latest：取前几个启用库的第一页合并
+        const libs = enabledLibraries().slice(0, parentId ? 1 : 4);
+        const items = [];
+        for (const l of libs) {
+          try {
+            const { items: page } = await listItems(l, 0, Math.ceil(limit / libs.length));
+            items.push(...page.map(it => E.seriesItem(it, registerSeries(l, it), ctx)));
+          } catch {}
+        }
+        return send(res, 200, { Items: items.slice(0, limit), TotalRecordCount: items.length });
+      }
+      return send(res, 200, { Items: [], TotalRecordCount: 0 });
+    }
+    if (p === '/Search/Hints') {
+      const term = q.get('SearchTerm') || '';
+      if (!term) return send(res, 200, { SearchHints: [], TotalRecordCount: 0 });
+      const results = await aggregateSearch(term);
+      const hints = results.slice(0, 50).map(({ item, rec }) => ({
+        ItemId: rec.id, Id: rec.id, Name: item.title || item.name, Type: 'Series',
+        MediaType: 'Video', ProductionYear: undefined,
+        PrimaryImageTag: E.posterOf(item) ? 'poster' : undefined,
+      }));
+      return send(res, 200, { SearchHints: hints, TotalRecordCount: hints.length });
+    }
+    if (p === '/Shows/NextUp') {
+      const items = [];
+      for (const r of store.listUserData(user.id)) {
+        const rec = store.getItem(r.itemId);
+        if (!rec || rec.kind !== 'episode') continue;
+        const seriesRec = store.getItem(rec.parentId);
+        if (!seriesRec) continue;
+        const detail = await loadDetail(seriesRec).catch(() => null);
+        const eps = (detail && detail.episodeItems) || [];
+        const next = eps[(rec.epIndex ?? 0) + 1];
+        if (next) {
+          const item = E.episodeItem(seriesRec, detail, next, (rec.epIndex ?? 0) + 1, ctx);
+          delete item._ep;
+          items.push(item);
+        }
+        if (items.length >= 20) break;
+      }
+      return send(res, 200, { Items: items, TotalRecordCount: items.length });
+    }
+
+    // 详情 / 季 / 集
+    if ((m = /^\/Shows\/([^/]+)\/Seasons$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, { error: 'not found' });
+      const detail = await loadDetail(rec);
+      const seasons = [...new Set((detail.episodeItems || []).map(ep => Number(ep.season || ep.seasonNumber || detail.season || 1) || 1))];
+      const items = (seasons.length ? seasons : [1]).map(s => E.seasonItem(rec, detail, ctx, s));
+      return send(res, 200, { Items: items, TotalRecordCount: items.length });
+    }
+    if ((m = /^\/Shows\/([^/]+)\/Episodes$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, { error: 'not found' });
+      const detail = await loadDetail(rec);
+      const seasonFilter = q.get('SeasonId') || q.get('Season');
+      let items = (detail.episodeItems || []).map((ep, i) => E.episodeItem(rec, detail, ep, i, ctx));
+      if (seasonFilter) {
+        const sNum = Number(String(seasonFilter).split('-s').pop()) || Number(seasonFilter);
+        if (sNum) items = items.filter(it => it.ParentIndexNumber === sNum);
+      }
+      const start = Math.max(0, Number(q.get('StartIndex') || 0));
+      const limit = Math.min(500, Math.max(1, Number(q.get('Limit') || 500)));
+      const page = items.slice(start, start + limit).map(({ _ep, ...rest }) => rest);
+      return send(res, 200, { Items: page, TotalRecordCount: items.length });
+    }
+    if ((m = /^\/(?:Users\/[^/]+\/)?Items\/([^/]+)$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, { error: 'not found' });
+      const item = await itemForRecord(rec, ctx, true);
+      return item ? send(res, 200, item) : send(res, 404, { error: 'not found' });
+    }
+    if ((m = /^\/Items\/([^/]+)\/Images\/(Primary|Backdrop)(?:\/\d+)?$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      const meta = (rec && rec.meta) || {};
+      const url = m[2] === 'Backdrop' ? (meta.backdrop || meta.poster) : (meta.poster || meta.backdrop);
+      if (!url) return send(res, 404, null);
+      return proxyImage(res, url);
+    }
+
+    // 播放
+    if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(p))) {
+      if (method === 'POST') await readBody(req);
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, { error: 'not found' });
+      const { seriesRec, epRec } = await resolvePlayable(rec);
+      const streams = await loadStreams(seriesRec, epRec);
+      const sources = streams.map((s, i) => {
+        const ms = E.mediaSource(m[1], s, i, ctx);
+        streamSources.set(ms.Id, { url: s.url, headers: s.headers, dataBody: s.dataBody, dataContentType: s.dataContentType, at: Date.now() });
+        return ms;
+      });
+      return send(res, 200, {
+        MediaSources: sources,
+        PlaySessionId: crypto.randomUUID().replace(/-/g, ''),
+      });
+    }
+    if ((m = /^\/Videos\/([^/]+)\/(stream|master\.m3u8|original\.m3u8)$/.exec(p))) {
+      const rec = store.getItem(m[1]);
+      if (!rec) return send(res, 404, null);
+      const sourceId = q.get('MediaSourceId');
+      let source = sourceId && streamSources.get(sourceId);
+      if (!source || Date.now() - source.at > 10 * 60000) {
+        const { seriesRec, epRec } = await resolvePlayable(rec);
+        const streams = await loadStreams(seriesRec, epRec);
+        if (!streams.length) return send(res, 404, null);
+        const idx = Number((/-src-(\d+)$/.exec(sourceId || '') || [])[1] || 0);
+        source = streams[idx] || streams[0];
+      }
+      if (source.dataBody) {
+        res.writeHead(200, { 'content-type': source.dataContentType || 'application/vnd.apple.mpegurl',
+          'content-length': source.dataBody.length, 'cache-control': 'no-store' });
+        return res.end(source.dataBody);
+      }
+      const proxyMode = process.env.STREAM_PROXY || 'auto';
+      const needProxy = proxyMode === 'always' ||
+        (proxyMode === 'auto' && source.headers && Object.keys(source.headers).length > 0);
+      if (needProxy) return proxyStream(req, res, source);
+      res.writeHead(302, { Location: source.url, 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+
+    // 进度 / 收藏 / 已看
+    if (p.startsWith('/Sessions/Playing')) {
+      const body = await readBody(req).catch(() => ({}));
+      const itemId = body.ItemId || body.Itemid;
+      if (itemId) {
+        const patch = {};
+        if (body.PositionTicks != null) patch.PlaybackPositionTicks = Number(body.PositionTicks) || 0;
+        if (body.RunTimeTicks != null) patch.RunTimeTicks = Number(body.RunTimeTicks) || 0;
+        if (p.endsWith('/Stopped')) {
+          const d = store.getUserData(user.id, itemId) || {};
+          patch.PlayCount = Number(d.PlayCount || 0) + 1;
+          const runtime = Number(patch.RunTimeTicks || d.RunTimeTicks || 0);
+          const pos = Number(patch.PlaybackPositionTicks ?? d.PlaybackPositionTicks ?? 0);
+          if (runtime > 0 && pos / runtime > 0.9) { patch.Played = true; patch.PlaybackPositionTicks = 0; }
+        }
+        store.setUserData(user.id, itemId, patch);
+        // 镜像到剧集条目，Resume/NextUp 用
+        const rec = store.getItem(itemId);
+        if (rec && rec.kind === 'episode' && rec.parentId) {
+          store.setUserData(user.id, rec.parentId, patch);
+        }
+      }
+      return send(res, 204, null);
+    }
+    if ((m = /^\/Users\/[^/]+\/(FavoriteItems|PlayedItems)\/([^/]+)$/.exec(p))) {
+      const field = m[1] === 'FavoriteItems' ? 'IsFavorite' : 'Played';
+      const value = method !== 'DELETE';
+      const data = store.setUserData(user.id, m[2], { [field]: value });
+      return send(res, 200, E.userDataOf(store, user.id, m[2]));
+    }
+    if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)\/UserData$/.exec(p)) && method === 'POST') {
+      const body = await readBody(req);
+      const patch = {};
+      for (const k of ['IsFavorite', 'Played', 'PlaybackPositionTicks', 'PlayCount']) {
+        if (body[k] !== undefined) patch[k] = body[k];
+      }
+      store.setUserData(user.id, m[1], patch);
+      return send(res, 200, E.userDataOf(store, user.id, m[1]));
+    }
+    if (p === '/Items/Suggestions' || p.endsWith('/Similar')) {
+      return send(res, 200, { Items: [], TotalRecordCount: 0 });
+    }
+    return send(res, 404, { error: 'unhandled: ' + method + ' ' + p });
+  }
+
+  async function resolvePlayable(rec) {
+    if (rec.kind === 'episode') {
+      const seriesRec = store.getItem(rec.parentId) || rec;
+      return { seriesRec, epRec: rec };
+    }
+    const detail = await loadDetail(rec).catch(() => ({}));
+    const first = (detail.episodeItems || [])[0];
+    if (first) {
+      const item = E.episodeItem(rec, detail, first, 0, ctxFor(null));
+      return { seriesRec: rec, epRec: { epLink: item._ep.epLink, epNumber: item._ep.epNumber } };
+    }
+    return { seriesRec: rec, epRec: null };
+  }
+
+  async function itemForRecord(rec, ctx, withDetail = false) {
+    if (rec.kind === 'episode') {
+      const seriesRec = store.getItem(rec.parentId);
+      const detail = seriesRec ? await loadDetail(seriesRec).catch(() => ({})) : {};
+      const ep = (detail.episodeItems || [])[rec.epIndex ?? 0] || { link: rec.epLink, episode: rec.epNumber, title: rec.title };
+      const item = E.episodeItem(seriesRec || rec, detail, ep, rec.epIndex ?? 0, ctx);
+      delete item._ep;
+      item.MediaSources = [E.mediaSource(rec.id, { name: '在线播放', url: 'x.mp4' }, 0, ctx)];
+      item.Path = item.MediaSources[0].Path;
+      return item;
+    }
+    const metaItem = (rec.meta && rec.meta.item) || { title: rec.title, posterPath: rec.meta && rec.meta.poster };
+    if (!withDetail) return E.seriesItem(metaItem, rec, ctx);
+    const detail = await loadDetail(rec).catch(() => metaItem);
+    const merged = { ...metaItem, ...detail };
+    const item = E.seriesItem(merged, rec, ctx);
+    if (Array.isArray(detail.episodeItems)) {
+      item.ChildCount = detail.episodeItems.length;
+      item.RecursiveItemCount = detail.episodeItems.length;
+    }
+    return item;
+  }
+
+  return { server, store, runtime, updater, candidateLibraries, enabledLibraries };
+}
+
+module.exports = { createApp, VERSION };

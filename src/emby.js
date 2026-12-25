@@ -1,0 +1,184 @@
+'use strict';
+// VideoItem / episodeItems -> Emby Item 映射。短剧以剧集为主，季固定第 1 季（模块自带 season 时尊重）。
+const crypto = require('crypto');
+
+const TICKS = 10000000;
+const sha = (s, n = 24) => crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, n);
+
+// 同剧跨库同一 ID：只由 widgetId+link 决定，与所在库无关
+const seriesId = (widgetId, link) => 'sd-' + sha(widgetId + '|' + link);
+const seasonId = (sid, season = 1) => sid + '-s' + season;
+const episodeId = (widgetId, seriesLink, epLink, epNumber) =>
+  'sd-ep-' + sha(widgetId + '|' + seriesLink + '|' + (epLink || '') + '|' + epNumber);
+const libraryId = key => 'sd-lib-' + sha(key, 16);
+const genreId = (paramName, value) =>
+  'sd-genre-' + Buffer.from(JSON.stringify({ p: paramName, v: value })).toString('base64url');
+function parseGenreId(id) {
+  try {
+    const o = JSON.parse(Buffer.from(String(id).replace(/^sd-genre-/, ''), 'base64url').toString('utf8'));
+    return o && o.p ? o : null;
+  } catch { return null; }
+}
+
+const clean = v => String(v == null ? '' : v).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+function posterOf(item) {
+  const u = item && (item.posterPath || item.posterUrl || item.coverUrl || item.cover || item.detailPoster || item.image);
+  if (!u) return '';
+  const s = String(u);
+  return s.startsWith('//') ? 'https:' + s : s;
+}
+function backdropOf(item) {
+  const u = item && (item.backdropPath || item.backdropUrl ||
+    (Array.isArray(item.backdropPaths) && item.backdropPaths[0]));
+  if (!u) return posterOf(item);
+  const s = String(u);
+  return s.startsWith('//') ? 'https:' + s : s;
+}
+function genresOf(item) {
+  const out = [];
+  if (Array.isArray(item.genreItems)) out.push(...item.genreItems.map(g => g && (g.title || g.name)).filter(Boolean));
+  if (item.genreTitle) out.push(...String(item.genreTitle).split(/[,/、|]/).map(s => s.trim()).filter(Boolean));
+  if (Array.isArray(item.genres)) out.push(...item.genres.filter(Boolean));
+  return [...new Set(out.map(String))];
+}
+function yearOf(item) {
+  const m = /(\d{4})/.exec(String((item && (item.releaseDate || item.year || item.airDate)) || ''));
+  return m ? Number(m[1]) : undefined;
+}
+function runtimeTicksOf(item) {
+  if (!item) return undefined;
+  if (item.durationSeconds) return Math.round(Number(item.durationSeconds) * TICKS);
+  if (item.runtimeMinutes) return Math.round(Number(item.runtimeMinutes) * 60 * TICKS);
+  const m = /(\d{1,3})\s*分/.exec(String(item.duration || item.runtime || ''));
+  return m ? Number(m[1]) * 60 * TICKS : undefined;
+}
+
+function userDataOf(store, userId, itemId) {
+  const d = (store && userId && store.getUserData(userId, itemId)) || {};
+  const pos = Number(d.PlaybackPositionTicks || 0);
+  const runtime = Number(d.RunTimeTicks || 0);
+  return {
+    PlaybackPositionTicks: pos,
+    PlayCount: Number(d.PlayCount || 0),
+    IsFavorite: !!d.IsFavorite,
+    Played: !!d.Played,
+    ...(runtime > 0 && pos > 0 ? { PlayedPercentage: Math.min(100, pos / runtime * 100) } : {}),
+    ...(d.LastActivityDate ? { LastPlayedDate: new Date(d.LastActivityDate).toISOString() } : {}),
+  };
+}
+
+function baseFields(item, ctx) {
+  const poster = posterOf(item);
+  const backdrop = backdropOf(item);
+  return {
+    Name: clean(item.title || item.name) || '未命名',
+    ServerId: ctx.serverId,
+    Overview: clean(item.description || item.overview) || undefined,
+    ProductionYear: yearOf(item),
+    PremiereDate: item.releaseDate && /^\d{4}-\d{2}-\d{2}/.test(item.releaseDate) ? item.releaseDate : undefined,
+    CommunityRating: item.rating ? Number(item.rating) || undefined : undefined,
+    Genres: genresOf(item),
+    ImageTags: poster ? { Primary: sha(poster, 12) } : {},
+    BackdropImageTags: backdrop ? [sha(backdrop, 12)] : [],
+    RunTimeTicks: runtimeTicksOf(item),
+  };
+}
+
+// 列表/搜索结果 -> Series（短剧默认剧集；mediaType=movie 时 Movie）
+function seriesItem(item, rec, ctx) {
+  const fields = baseFields(item, ctx);
+  const isMovie = String(item.mediaType || '').toLowerCase() === 'movie';
+  const out = {
+    ...fields,
+    Id: rec.id,
+    Type: isMovie ? 'Movie' : 'Series',
+    MediaType: 'Video',
+    IsFolder: !isMovie,
+    ParentId: rec.libraryId || undefined,
+    Status: 'Continuing',
+    UserData: userDataOf(ctx.store, ctx.userId, rec.id),
+  };
+  if (Array.isArray(item.episodeItems) && item.episodeItems.length) {
+    out.ChildCount = item.episodeItems.length;
+    out.RecursiveItemCount = item.episodeItems.length;
+  }
+  if (rec.platform) out.Overview = [fields.Overview, '来源：' + rec.platform].filter(Boolean).join('\n');
+  return out;
+}
+
+function seasonItem(seriesRec, detail, ctx, season = 1) {
+  const fields = baseFields(detail || {}, ctx);
+  const count = Array.isArray(detail && detail.episodeItems) ? detail.episodeItems.length : 0;
+  return {
+    Name: '第 ' + season + ' 季',
+    ServerId: ctx.serverId,
+    Id: seasonId(seriesRec.id, season),
+    Type: 'Season', MediaType: 'Video', IsFolder: true,
+    IndexNumber: season,
+    ParentId: seriesRec.id, SeriesId: seriesRec.id, SeriesName: fields.Name,
+    ChildCount: count, RecursiveItemCount: count,
+    ImageTags: fields.ImageTags, BackdropImageTags: fields.BackdropImageTags,
+    Overview: fields.Overview,
+    UserData: userDataOf(ctx.store, ctx.userId, seasonId(seriesRec.id, season)),
+  };
+}
+
+function episodeItem(seriesRec, detail, ep, index, ctx) {
+  const season = Number(ep.season || ep.seasonNumber || (detail && detail.season) || 1) || 1;
+  const epNumber = Number(ep.episode || ep.episodeNumber || index + 1) || index + 1;
+  const id = episodeId(seriesRec.widgetId, seriesRec.link, ep.link || ep.id, epNumber);
+  const paid = !!(ep.paid || ep.locked || ep.isPaid || ep.vip);
+  const title = clean(ep.title) && !/^第\s*\d+\s*集$/.test(clean(ep.title))
+    ? clean(ep.title) : '第 ' + epNumber + ' 集';
+  const fields = baseFields({ ...detail, ...ep, title }, ctx);
+  return {
+    ...fields,
+    Name: paid ? title + '（付费）' : title,
+    Id: id,
+    Type: 'Episode', MediaType: 'Video', IsFolder: false,
+    IndexNumber: epNumber, ParentIndexNumber: season,
+    ParentId: seasonId(seriesRec.id, season),
+    SeasonId: seasonId(seriesRec.id, season), SeasonName: '第 ' + season + ' 季',
+    SeriesId: seriesRec.id, SeriesName: clean(detail && detail.title),
+    SeriesPrimaryImageTag: fields.ImageTags.Primary,
+    Overview: [clean(ep.description), paid ? '付费/锁定剧集' : ''].filter(Boolean).join('\n') || undefined,
+    UserData: userDataOf(ctx.store, ctx.userId, id),
+    _ep: { id, epNumber, season, epLink: ep.link || ep.id || seriesRec.link, index, paid },
+  };
+}
+
+function containerOf(url) {
+  if (/mpegurl|\.m3u8/i.test(String(url || ''))) return 'm3u8';
+  const m = /\.([a-z0-9]{2,5})(?:\?|#|$)/i.exec(String(url || ''));
+  const ext = m ? m[1].toLowerCase() : '';
+  if (['mp4', 'm4v', 'mov', 'mkv', 'webm', 'ts', 'flv', 'm3u8'].includes(ext)) return ext;
+  return 'mp4'; // 短剧多为 MP4，不写死 m3u8
+}
+
+function mediaSource(itemId, stream, index, ctx) {
+  const streamUrl = ctx.serverUrl + '/emby/Videos/' + itemId + '/stream?MediaSourceId=' + itemId + '-src-' + index;
+  return {
+    Id: itemId + '-src-' + index,
+    Name: stream.name || ('线路 ' + (index + 1)),
+    ItemId: itemId,
+    Protocol: 'Http', Type: 'Default',
+    Container: containerOf(stream.url),
+    IsRemote: true,
+    Path: streamUrl, DirectStreamUrl: streamUrl,
+    SupportsDirectPlay: true, SupportsDirectStream: true, SupportsTranscoding: false,
+    IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false, RequiresLooping: false,
+    SupportsProbing: true, VideoType: 'VideoFile',
+    MediaStreams: [
+      { Index: 0, Type: 'Video', IsDefault: true, DisplayTitle: '视频' },
+      { Index: 1, Type: 'Audio', IsDefault: true, DisplayTitle: '音频' },
+    ],
+    DefaultAudioStreamIndex: 1,
+    Formats: [],
+  };
+}
+
+module.exports = {
+  TICKS, seriesId, seasonId, episodeId, libraryId, genreId, parseGenreId,
+  clean, posterOf, backdropOf, genresOf, userDataOf,
+  seriesItem, seasonItem, episodeItem, mediaSource, containerOf,
+};
