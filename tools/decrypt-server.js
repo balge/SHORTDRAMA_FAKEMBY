@@ -52,8 +52,20 @@ function sendJson(res, status, obj, extraHeaders) {
 }
 
 function clientIp(req) {
-  const addr = (req.socket && req.socket.remoteAddress) || 'unknown';
-  return addr.startsWith('::ffff:') ? addr.slice('::ffff:'.length) : addr;
+  const raw = (req.socket && req.socket.remoteAddress) || 'unknown';
+  const addr = raw.startsWith('::ffff:') ? raw.slice('::ffff:'.length) : raw;
+  // Behind a local reverse proxy every request arrives from loopback, which
+  // would collapse the per-IP rate limit into one global bucket. Only trust
+  // X-Forwarded-For when the direct peer is loopback (the proxy), and take
+  // its first entry; the proxy must overwrite the header with $remote_addr.
+  if (addr === '127.0.0.1' || addr === '::1') {
+    const xff = req.headers && req.headers['x-forwarded-for'];
+    if (typeof xff === 'string') {
+      const first = xff.split(',')[0].trim().replace(/^::ffff:/, '');
+      if (/^[0-9a-fA-F:.]+$/.test(first)) return first;
+    }
+  }
+  return addr;
 }
 
 function createServer({ key, bundleDir }) {

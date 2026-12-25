@@ -361,6 +361,31 @@ test('decrypt-server rate limits /decrypt to 10 requests per minute per IP', asy
   assert.equal(statuses[10], 429);
 });
 
+test('decrypt-server rate limit buckets by X-Forwarded-For behind loopback proxy', async (t) => {
+  const { outDir, keyHex } = buildFixtureBundle(t);
+  const { base } = await startServer(t, { bundleDir: outDir, keyHex });
+  const expectedMd5 = md5Hex(fs.readFileSync(path.join(outDir, 'bundle.enc')));
+  const post = (xff) => fetch(`${base}/decrypt`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-forwarded-for': xff },
+    body: JSON.stringify({ md5: expectedMd5 }),
+  });
+
+  // Same forwarded IP: 11th request is limited.
+  let last;
+  for (let i = 0; i < 11; i++) {
+    const res = await post('203.0.113.7');
+    last = res.status;
+    await res.arrayBuffer();
+  }
+  assert.equal(last, 429);
+
+  // A different forwarded IP has its own bucket.
+  const other = await post('203.0.113.8');
+  assert.equal(other.status, 200);
+  await other.arrayBuffer();
+});
+
 test('decrypt-server refuses to start without BUNDLE_KEY', (t) => {
   const tmp = makeTempDir(t);
   const env = { ...process.env, BUNDLE_DIR: tmp, HOST: '127.0.0.1', PORT: '0' };

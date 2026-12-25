@@ -52,12 +52,26 @@ function parseArgs(argv) {
  * Returns { id, version } where either may be null if not found.
  */
 function extractMetadata(source) {
+  // Bundled modules may embed an inner sub-module metadata block before the
+  // real entry metadata (and mention WidgetMetadata in probes/guards).
+  // The entry metadata is the last dotted id with a version nearby.
+  let last = null;
+  for (const m of source.matchAll(
+    /(?<![\w$])["']?id["']?\s*:\s*["'`]([^"'`]+)["'`]/g
+  )) {
+    if (!m[1].includes('.')) continue;
+    const windowText = source.slice(m.index, m.index + 1000);
+    const v = windowText.match(
+      /(?<![\w$])["']?version["']?\s*:\s*["'`]([^"'`]+)["'`]/
+    );
+    if (v) last = { id: m[1], version: v[1] };
+  }
+  if (last) return last;
+
   const marker = source.indexOf('WidgetMetadata');
   if (marker === -1) {
     return { id: null, version: null };
   }
-  // Only look in a window after the declaration so unrelated id/version
-  // fields later in the file are not picked up.
   const windowText = source.slice(marker, marker + 5000);
   const pick = (field) => {
     const re = new RegExp(
