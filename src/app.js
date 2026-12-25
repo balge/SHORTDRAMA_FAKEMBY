@@ -420,7 +420,7 @@ function createApp(opts = {}) {
       ]).catch(() => []);
     }
     // 生成图落盘缓存（key 含库名/海报 tag，改名或换海报自动失效），重启后面板封面秒出
-    const svgKey = 'cover-svg:' + lib.id + ':' + maxPosterBytes + ':' + bookshelfTag(lib.name, lib.platform, urls);
+    const svgKey = 'cover-svg2:' + lib.id + ':' + maxPosterBytes + ':' + bookshelfTag(lib.name, lib.platform, urls);
     const savedSvg = cache.peek(svgKey);
     if (savedSvg && savedSvg.fresh && typeof savedSvg.value === 'string') {
       libCoverCache.set(lib.id, { at: savedSvg.updatedAt, urls, svg: savedSvg.value });
@@ -428,7 +428,9 @@ function createApp(opts = {}) {
     }
     // 海报并行抓取（限单张大小，避免整图过大），取前五张成功的立架
     const fetched = await Promise.all(urls.map(url => fetchImage(url, maxPosterBytes).catch(() => null)));
-    const posters = fetched.filter(Boolean).slice(0, 5)
+    // HEIC 海报（红果/抖音签名图）多数浏览器与播放器不渲染，嵌进书架会整图发暗；
+    // 过滤后退渐变书架图保标题可见。条目海报代理不滤，iOS 端原生可解 HEIC。
+    const posters = fetched.filter(img => img && !/heic|heif/i.test(img.ct)).slice(0, 5)
       .map(img => `data:${img.ct};base64,${img.buf.toString('base64')}`);
     const svg = bookshelfSvg(lib.name, lib.platform, posters);
     const cur = libCoverCache.get(lib.id) || { urls };
