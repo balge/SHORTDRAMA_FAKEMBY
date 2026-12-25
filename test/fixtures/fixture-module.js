@@ -28,7 +28,8 @@ function card(d) {
 }
 async function loadList(params = {}) {
   const list = DB.filter(d => !params.category || d.category === params.category);
-  return list.map(card);
+  const page = Math.max(1, Number(params.page || 1));
+  return list.slice((page - 1) * 2, page * 2).map(card); // 每页 2 部，验媒体库翻页
 }
 async function loadRank() { return [...DB].reverse().map(card); }
 async function loadCalendar() { return []; }
@@ -50,5 +51,16 @@ async function loadDetail(link) {
 }
 async function loadResource(params = {}) {
   const ep = params.episode || params.episodeNumber || 1;
+  if (Number(ep) === 2) {
+    // 红果形态：内嵌 m3u8，分片与 init 都是 data: URI
+    const seg = Buffer.from('fake-fmp4-segment-bytes').toString('base64');
+    const init = Buffer.from('fake-init-segment').toString('base64');
+    const playlist = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:4',
+      '#EXT-X-MAP:URI="data:video/mp4;base64,' + init + '"',
+      '#EXTINF:4.0,', 'data:video/mp4;base64,' + seg,
+      '#EXTINF:4.0,', 'data:video/mp4;base64,' + seg, '#EXT-X-ENDLIST'].join('\n');
+    return [{ name: '测试线路 1080', url: 'data:application/vnd.apple.mpegurl;base64,' +
+      Buffer.from(playlist).toString('base64') }];
+  }
   return [{ name: '测试线路', url: 'https://example.com/video/ep' + ep + '.mp4' }];
 }

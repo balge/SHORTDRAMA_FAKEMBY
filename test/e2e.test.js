@@ -71,6 +71,13 @@ test('库列表/Genres 筛选/详情/120集/付费集', async () => {
   assert.ok(list.body.Items.length >= 3);
   const first = list.body.Items.find(i => i.Name === '万妖图录传');
   assert.ok(first);
+  // 翻页：TotalRecordCount 必须大于本页末尾，客户端才会继续拉下一页
+  const page1 = await req('/Users/' + userId + '/Items?ParentId=' + lib.Id + '&StartIndex=0&Limit=2');
+  assert.equal(page1.body.Items.length, 2);
+  assert.ok(page1.body.TotalRecordCount > 2, 'total=' + page1.body.TotalRecordCount);
+  const page2 = await req('/Users/' + userId + '/Items?ParentId=' + lib.Id + '&StartIndex=2&Limit=2');
+  assert.equal(page2.body.Items.length, 2);
+  assert.notEqual(page2.body.Items[0].Id, page1.body.Items[0].Id);
 
   const genres = await req('/Genres?ParentId=' + lib.Id);
   assert.equal(genres.status, 200);
@@ -113,6 +120,43 @@ test('PlaybackInfo 与 stream 302', async () => {
   const stream = await req('/Videos/' + ep.Id + '/stream?MediaSourceId=' + info.body.MediaSources[0].Id);
   assert.equal(stream.status, 302);
   assert.ok(stream.headers.get('location').endsWith('/ep1.mp4'));
+  // SenPlayer 等播放器拉 stream 不带鉴权头，DirectStreamUrl 必须自带 api_key
+  const direct = info.body.MediaSources[0].DirectStreamUrl;
+  assert.ok(direct.includes('api_key='), direct);
+  const noHeader = await fetch(direct.replace('/emby/', '/'), { redirect: 'manual' });
+  assert.equal(noHeader.status, 302);
+  // Path / TranscodingUrl 同样自带 api_key（不同客户端取不同字段）
+  for (const f of ['Path', 'DirectStreamUrl', 'TranscodingUrl']) {
+    assert.ok(info.body.MediaSources[0][f].includes('api_key='), f);
+  }
+  // 无 key 无头拉 stream 仍 401（鉴权不放松）
+  const denied = await fetch(base + '/Videos/' + ep.Id + '/stream?MediaSourceId=' + info.body.MediaSources[0].Id,
+    { redirect: 'manual' });
+  assert.equal(denied.status, 401);
+});
+
+test('红果 data: 分片 m3u8 改写为带 key 分片端点（SenPlayer 401 回归）', async () => {
+  const eps = await req('/Shows/' + globalThis._first.Id + '/Episodes?Limit=5');
+  const ep2 = eps.body.Items[1];
+  const info = await req('/Items/' + ep2.Id + '/PlaybackInfo', { method: 'POST', body: '{}' });
+  assert.equal(info.status, 200);
+  const direct = info.body.MediaSources[0].DirectStreamUrl;
+  // 模拟 SenPlayer：不带任何鉴权头拉 DirectStreamUrl
+  const pl = await fetch(direct);
+  assert.equal(pl.status, 200);
+  const text = await pl.text();
+  assert.ok(text.includes('#EXTM3U'));
+  assert.ok(!text.includes('data:'), 'playlist 不应再含 data: URI');
+  const segUrls = [...text.matchAll(/(?:URI="|\n)(\/emby\/Videos\/[^"\n]+)/g)].map(m => m[1]);
+  assert.ok(segUrls.length >= 3, text); // init + 2 分片
+  for (const u of segUrls) {
+    assert.ok(u.includes('api_key='), u);
+    const seg = await fetch(base + u); // 无头
+    assert.equal(seg.status, 200);
+    assert.ok((await seg.arrayBuffer()).byteLength > 0);
+    const noKey = await fetch(base + u.replace(/&api_key=[^&]+/, ''));
+    assert.equal(noKey.status, 401);
+  }
 });
 
 test('进度/收藏/已看/Resume/NextUp', async () => {

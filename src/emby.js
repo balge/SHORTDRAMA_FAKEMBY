@@ -168,7 +168,10 @@ function containerOf(url) {
 }
 
 function mediaSource(itemId, stream, index, ctx) {
-  const streamUrl = ctx.serverUrl + '/emby/Videos/' + itemId + '/stream?MediaSourceId=' + itemId + '-src-' + index;
+  // DirectStreamUrl 必须带 api_key：SenPlayer 等播放器拉 stream 时不带鉴权头，
+  // 不带 key 会 401 播放失败（真 Emby 同样把 api_key 拼进 DirectStreamUrl）。
+  const streamUrl = ctx.serverUrl + '/emby/Videos/' + itemId + '/stream?MediaSourceId=' + itemId + '-src-' + index +
+    (ctx.token ? '&api_key=' + encodeURIComponent(ctx.token) : '');
   return {
     Id: itemId + '-src-' + index,
     Name: stream.name || ('线路 ' + (index + 1)),
@@ -176,7 +179,7 @@ function mediaSource(itemId, stream, index, ctx) {
     Protocol: 'Http', Type: 'Default',
     Container: containerOf(stream.url),
     IsRemote: true,
-    Path: streamUrl, DirectStreamUrl: streamUrl,
+    Path: streamUrl, DirectStreamUrl: streamUrl, TranscodingUrl: streamUrl,
     SupportsDirectPlay: true, SupportsDirectStream: true, SupportsTranscoding: false,
     IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false, RequiresLooping: false,
     SupportsProbing: true, VideoType: 'VideoFile',

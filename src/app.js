@@ -53,6 +53,69 @@ function createApp(opts = {}) {
   const { WidgetRuntime } = require('./runtime');
   const runtime = new WidgetRuntime({ dataDir });
   const streamSources = new Map(); // sourceId -> {url, headers, at}
+  const segmentStore = new Map(); // segKey -> {body|url, headers, contentType, at}
+  const SEGMENT_TTL = 30 * 60000;
+  function pruneSegments() {
+    const now = Date.now();
+    for (const [k, v] of segmentStore) if (now - v.at > SEGMENT_TTL) segmentStore.delete(k);
+    while (segmentStore.size > 4000) segmentStore.delete(segmentStore.keys().next().value);
+  }
+  // m3u8 分片改写：红果内嵌列表分片是 data: URI，SenPlayer 不认 data:，
+  // 会把它当相对路径拼到 stream 后面请求（无 api_key -> 401，播放失败）。
+  // 代理 m3u8 的相对分片同理会拼到 /Videos/:id/ 下无路由。
+  // 统一改写为本服务分片端点并拼用户自己的 api_key（session key），
+  // 分片字节/上游地址存内存表，端点凭 key + segKey 取数。
+  function rewritePlaylist(text, { itemId, sourceId, token, baseUrl, headers }) {
+    pruneSegments();
+    let n = 0;
+    const segUrl = entry => {
+      const key = sourceId + '-seg-' + (n++);
+      segmentStore.set(key, { ...entry, at: Date.now() });
+      return '/emby/Videos/' + itemId + '/segment?MediaSourceId=' + encodeURIComponent(sourceId) +
+        '&seg=' + encodeURIComponent(key) + (token ? '&api_key=' + encodeURIComponent(token) : '');
+    };
+    const mapUri = uri => {
+      const dm = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(uri);
+      if (dm) {
+        const body = dm[2] ? Buffer.from(dm[3], 'base64')
+          : Buffer.from(decodeURIComponent(dm[3]), 'utf8');
+        return segUrl({ body, contentType: dm[1] || 'video/mp4' });
+      }
+      if (/^https?:\/\//i.test(uri) || baseUrl) {
+        let abs;
+        try { abs = new URL(uri, baseUrl).href; } catch { return uri; }
+        return segUrl({ url: abs, headers: headers || {} });
+      }
+      return uri;
+    };
+    return text.split(/\r?\n/).map(line => {
+      const t = line.trim();
+      if (!t) return line;
+      if (t.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (m0, uri) => 'URI="' + mapUri(uri) + '"');
+      }
+      return mapUri(t);
+    }).join('\n');
+  }
+  function sendBodyWithRange(req, res, body, contentType) {
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    if (range && (range[1] || range[2])) {
+      let start = range[1] ? Number(range[1]) : Math.max(0, body.length - Number(range[2]));
+      let end = range[1] && range[2] ? Math.min(Number(range[2]), body.length - 1) : body.length - 1;
+      if (start > end || start >= body.length) {
+        res.writeHead(416, { 'content-range': 'bytes */' + body.length });
+        return res.end();
+      }
+      const slice = body.subarray(start, end + 1);
+      res.writeHead(206, { 'content-type': contentType, 'content-length': slice.length,
+        'content-range': 'bytes ' + start + '-' + end + '/' + body.length,
+        'accept-ranges': 'bytes', 'cache-control': 'no-store' });
+      return res.end(slice);
+    }
+    res.writeHead(200, { 'content-type': contentType, 'content-length': body.length,
+      'accept-ranges': 'bytes', 'cache-control': 'no-store' });
+    return res.end(body);
+  }
   const libCoverCache = new Map(); // libId -> {at, urls}（书架封面海报 URL；成品图走 imageStore 落盘）
   const imageStore = new ImageStore(path.join(dataDir, 'image-cache'));
   const libCoverInflight = new Map();
@@ -161,27 +224,36 @@ function createApp(opts = {}) {
     }, { force });
   }
   async function listItems(lib, start, limit, extraParams = {}, { force = false } = {}) {
-    // 分页并行拉：此前逐页串行，冷库 Limit=50 要等 3-6 页×平台耗时（实测最高 5.2s）。
-    // 先拿第一页估页大小，再把其余页并发拉齐；每页各自走缓存。
+    // 分页并行拉：先拿第一页估页大小，再把其余页并发拉齐；每页各自走缓存。
+    // 必须拉到超过 start+limit 才停：TotalRecordCount 若正好等于本页末尾，
+    // Emby 客户端会以为只有一页、不再翻页（此前 needPages 封顶 6 且 total=已拉数，
+    // Limit 较大时 total 恰等于返回数，媒体库只展示一页）。
     const first = await callList(lib, 1, extraParams, { force });
-    const pages = [first];
     const pageSize = Math.max(first.length, 1);
-    const needPages = Math.min(6, Math.max(1, Math.ceil((start + limit) / pageSize)));
-    if (first.length >= 5 && needPages > 1) {
-      const rest = await Promise.all(
-        Array.from({ length: needPages - 1 }, (_, i) =>
-          callList(lib, i + 2, extraParams, { force }).catch(() => [])));
-      pages.push(...rest);
-    }
     const out = []; const seen = new Set();
-    for (const items of pages) {
-      if (!items.length) break;
+    const absorb = items => {
+      let added = 0;
       for (const it of items) {
         const link = it.link || it.id;
         if (!link || seen.has(link)) continue;
-        seen.add(link); out.push(it);
+        seen.add(link); out.push(it); added++;
       }
-      if (items.length < 5) break;
+      return added;
+    };
+    absorb(first);
+    let terminal = first.length === 0;
+    let nextPage = 2;
+    while (!terminal && out.length <= start + limit && nextPage <= 60) {
+      // 按页大小估还需几页，一批并发拉（上限 6 页/批，防平台限流）
+      const est = Math.max(1, Math.ceil((start + limit + 1 - out.length) / pageSize));
+      const batch = Math.min(6, est);
+      const pages = await Promise.all(
+        Array.from({ length: batch }, (_, i) =>
+          callList(lib, nextPage + i, extraParams, { force }).catch(() => [])));
+      nextPage += batch;
+      for (const items of pages) {
+        if (!items.length || absorb(items) === 0) { terminal = true; break; }
+      }
     }
     // 顺手记库封面海报：第一页前五部有海报的剧（无筛选条件时），立在书架上
     if (start === 0 && !Object.keys(extraParams).length) {
@@ -351,7 +423,7 @@ function createApp(opts = {}) {
     (/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$/.test(h) ||
      /^\[[0-9a-fA-F:]+\](:\d{1,5})?$/.test(h));
   const firstHeader = v => (Array.isArray(v) ? v[0] : String(v || '')).split(',')[0].trim();
-  function ctxFor(req, userId) {
+  function ctxFor(req, userId, token) {
     let proto = 'http';
     let host = req && req.headers.host;
     if (req && trustProxy) {
@@ -361,7 +433,7 @@ function createApp(opts = {}) {
       if (validHost(fwdHost)) host = fwdHost;
     }
     if (!validHost(host)) host = '127.0.0.1';
-    const ctx = { serverId, serverUrl: proto + '://' + host, proto, store, userId };
+    const ctx = { serverId, serverUrl: proto + '://' + host, proto, store, userId, token };
     // userdata 整表懒加载：图片等不需要的请求不白查库
     let map = null;
     Object.defineProperty(ctx, 'userDataMap', {
@@ -574,10 +646,22 @@ function createApp(opts = {}) {
     });
   }
 
-  async function proxyStream(req, res, source) {
+  async function proxyStream(req, res, source, playCtx) {
     const headers = { ...source.headers };
-    if (req.headers.range) headers.range = req.headers.range;
+    const isPlaylist = /\.m3u8(?:\?|#|$)/i.test(source.url);
+    if (req.headers.range && !isPlaylist) headers.range = req.headers.range;
     const r = await fetch(source.url, { headers, signal: AbortSignal.timeout(30000) });
+    const ct = r.headers.get('content-type') || '';
+    if (r.ok && playCtx && (isPlaylist || /mpegurl/i.test(ct))) {
+      const text = await r.text();
+      if (text.includes('#EXTM3U')) {
+        const body = Buffer.from(rewritePlaylist(text, { ...playCtx, baseUrl: source.url, headers: source.headers }), 'utf8');
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl',
+          'content-length': body.length, 'cache-control': 'no-store' });
+        return res.end(body);
+      }
+      return sendBodyWithRange(req, res, Buffer.from(text, 'utf8'), ct || 'application/octet-stream');
+    }
     const out = {};
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
       if (r.headers.get(h)) out[h] = r.headers.get(h);
@@ -748,7 +832,7 @@ function createApp(opts = {}) {
     // 以下需登录
     const user = store.userByToken(tokenOf(req, url));
     if (!user) return send(res, 401, { error: '未登录' });
-    const ctx = ctxFor(req, user.id);
+    const ctx = ctxFor(req, user.id, tokenOf(req, url));
     let m;
 
     if (p === '/System/Info') {
@@ -993,17 +1077,33 @@ function createApp(opts = {}) {
         const idx = Number((/-src-(\d+)$/.exec(sourceId || '') || [])[1] || 0);
         source = streams[idx] || streams[0];
       }
+      const playCtx = { itemId: m[1], sourceId: sourceId || (m[1] + '-src-0'), token: ctx.token };
       if (source.dataBody) {
-        res.writeHead(200, { 'content-type': source.dataContentType || 'application/vnd.apple.mpegurl',
-          'content-length': source.dataBody.length, 'cache-control': 'no-store' });
-        return res.end(source.dataBody);
+        const ct = source.dataContentType || 'application/vnd.apple.mpegurl';
+        const text = /mpegurl/i.test(ct) ? source.dataBody.toString('utf8') : '';
+        if (text.includes('#EXTM3U')) {
+          const body = Buffer.from(rewritePlaylist(text, playCtx), 'utf8');
+          res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl',
+            'content-length': body.length, 'cache-control': 'no-store' });
+          return res.end(body);
+        }
+        return sendBodyWithRange(req, res, source.dataBody, ct);
       }
       const proxyMode = process.env.STREAM_PROXY || 'auto';
       const needProxy = proxyMode === 'always' ||
         (proxyMode === 'auto' && source.headers && Object.keys(source.headers).length > 0);
-      if (needProxy) return proxyStream(req, res, source);
+      if (needProxy) return proxyStream(req, res, source, playCtx);
       res.writeHead(302, { Location: source.url, 'Cache-Control': 'no-store' });
       return res.end();
+    }
+
+    // m3u8 分片（改写后的 data:/相对分片；URL 自带 api_key，无头播放器可拉）
+    if ((m = /^\/Videos\/([^/]+)\/segment$/.exec(p))) {
+      pruneSegments();
+      const seg = segmentStore.get(q.get('seg') || '');
+      if (!seg) return send(res, 404, null);
+      if (seg.body) return sendBodyWithRange(req, res, seg.body, seg.contentType || 'video/mp4');
+      return proxyStream(req, res, { url: seg.url, headers: seg.headers || {} }, null);
     }
 
     // 进度 / 收藏 / 已看
