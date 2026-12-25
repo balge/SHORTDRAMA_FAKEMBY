@@ -409,7 +409,7 @@ function createApp(opts = {}) {
     return true;
   }
   // 书架库封面 SVG：海报抓取后 data URI 内嵌立在架上，整图缓存
-  async function libBookshelfSvg(lib) {
+  async function libBookshelfSvg(lib, { maxPosterBytes = 350 * 1024 } = {}) {
     const hit = libCoverCache.get(lib.id);
     if (hit && hit.svg && Date.now() - hit.at < COVER_TTL) return hit.svg;
     let urls = (hit && hit.urls && hit.urls.length) ? hit.urls : coverUrlsOf(lib);
@@ -420,14 +420,14 @@ function createApp(opts = {}) {
       ]).catch(() => []);
     }
     // 生成图落盘缓存（key 含库名/海报 tag，改名或换海报自动失效），重启后面板封面秒出
-    const svgKey = 'cover-svg:' + lib.id + ':' + bookshelfTag(lib.name, lib.platform, urls);
+    const svgKey = 'cover-svg:' + lib.id + ':' + maxPosterBytes + ':' + bookshelfTag(lib.name, lib.platform, urls);
     const savedSvg = cache.peek(svgKey);
     if (savedSvg && savedSvg.fresh && typeof savedSvg.value === 'string') {
       libCoverCache.set(lib.id, { at: savedSvg.updatedAt, urls, svg: savedSvg.value });
       return savedSvg.value;
     }
     // 海报并行抓取（限单张大小，避免整图过大），取前五张成功的立架
-    const fetched = await Promise.all(urls.map(url => fetchImage(url, 350 * 1024).catch(() => null)));
+    const fetched = await Promise.all(urls.map(url => fetchImage(url, maxPosterBytes).catch(() => null)));
     const posters = fetched.filter(Boolean).slice(0, 5)
       .map(img => `data:${img.ct};base64,${img.buf.toString('base64')}`);
     const svg = bookshelfSvg(lib.name, lib.platform, posters);
@@ -519,11 +519,18 @@ function createApp(opts = {}) {
       if (panelCover && method === 'GET') {
         const lib = libraryById(panelCover[1]);
         if (!lib) return sendPlaceholder(res, '媒体库', '');
-        const svg = await libBookshelfSvg(lib);
+        const etag = '"' + libCoverTag(lib) + '-thumb"';
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304, { etag, 'cache-control': 'private, max-age=86400' });
+          return res.end();
+        }
+        // 面板缩略图限海报大小，整图轻量，列表打开快；Emby 端仍用高清版
+        const svg = await libBookshelfSvg(lib, { maxPosterBytes: 100 * 1024 });
         res.writeHead(200, {
           'content-type': 'image/svg+xml; charset=utf-8',
           'content-length': Buffer.byteLength(svg),
-          'cache-control': 'private, max-age=3600',
+          'cache-control': 'private, max-age=86400',
+          etag,
         });
         return res.end(svg);
       }
