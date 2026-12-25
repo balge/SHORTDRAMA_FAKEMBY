@@ -13,7 +13,7 @@ const PALETTES = [
   ['#312e81', '#4f46e5'], ['#7f1d1d', '#dc2626'], ['#14532d', '#16a34a'],
   ['#164e63', '#0891b2'],
 ];
-const FONT = "'Noto Sans CJK SC','PingFang SC','Microsoft YaHei','WenQuanYi Micro Hei',sans-serif";
+const FONT = "'Noto Sans CJK SC','PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif";
 
 const esc = s => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')

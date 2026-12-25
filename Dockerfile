@@ -1,6 +1,6 @@
 FROM node:24-alpine
 # 中文字体：书架封面 PNG 标题渲染用（sharp/librsvg 走 fontconfig）
-RUN apk add --no-cache font-wqy-microhei fontconfig
+RUN apk add --no-cache font-wqy-zenhei fontconfig
 WORKDIR /app
 COPY package.json package-lock.json ./
 # sharp（预编译 libvips，含 musl x64/arm64）+ heic-convert（libheif wasm，解红果/抖音 HEIC 海报）

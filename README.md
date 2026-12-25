@@ -30,7 +30,7 @@ docker compose up -d --build
 
 ## 直接运行
 
-需要 Node >= 22.5（用内置 `node:sqlite`）。封面生成依赖 sharp（合成 PNG 书架封面）与 heic-convert（解红果/抖音 HEIC 海报），先装依赖；系统需有中文字体（Docker 镜像已内置文泉驿微米黑）。
+需要 Node >= 22.5（用内置 `node:sqlite`）。封面生成依赖 sharp（合成 PNG 书架封面）与 heic-convert（解红果/抖音 HEIC 海报），先装依赖；系统需有中文字体（Docker 镜像已内置文泉驿正黑）。
 
 ```bash
 npm ci --omit=dev
