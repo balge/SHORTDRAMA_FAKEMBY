@@ -12,6 +12,7 @@ const E = require('./emby');
 const { panelHtml } = require('./panel');
 const { placeholderSvg, placeholderTag, bookshelfSvg, bookshelfTag } = require('./cover');
 const { BundleUpdater } = require('./bundle-updater');
+const { sortStreams } = require('./quality');
 
 let presets = { buildLibraries: () => [], genreOptionsOf: () => [] };
 let searchLib = { mergeSearchResults: (kw, per) => per.flatMap(p => p.items.map(i => ({ ...i, platform: p.platform }))) };
@@ -229,7 +230,8 @@ function createApp(opts = {}) {
       result = await runtime.invoke(rec.widgetId, 'loadResource', epLink, { timeoutMs: 60000 });
     }
     const arr = Array.isArray(result) ? result : (result && result.url ? [result] : []);
-    return arr.filter(s => s && s.url).map(s => {
+    // 按真实清晰度降序（解析 m3u8 实际宽高并纠正线路名标注），最高档排第一供客户端默认选中
+    return sortStreams(arr.filter(s => s && s.url).map(s => {
       const url = String(s.url);
       const dataMatch = /^(?:async:)?data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
       if (dataMatch) {
@@ -241,7 +243,7 @@ function createApp(opts = {}) {
       }
       return { name: s.name || '线路', url,
         headers: { ...(s.customHeaders || {}), ...(s.headers || {}) } };
-    });
+    }));
   }
   async function aggregateSearch(keyword) {
     const widgets = [...new Map(enabledLibraries().map(l => [l.widgetId, l])).values()];

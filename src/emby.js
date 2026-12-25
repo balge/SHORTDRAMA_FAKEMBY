@@ -170,8 +170,14 @@ function mediaSource(itemId, stream, index, ctx) {
     SupportsDirectPlay: true, SupportsDirectStream: true, SupportsTranscoding: false,
     IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false, RequiresLooping: false,
     SupportsProbing: true, VideoType: 'VideoFile',
+    ...(stream.bitrate ? { Bitrate: stream.bitrate } : {}),
     MediaStreams: [
-      { Index: 0, Type: 'Video', IsDefault: true, DisplayTitle: '视频' },
+      { Index: 0, Type: 'Video', IsDefault: true,
+        DisplayTitle: stream.width && stream.height
+          ? Math.min(stream.width, stream.height) + 'p' : '视频',
+        ...(stream.width ? { Width: stream.width } : {}),
+        ...(stream.height ? { Height: stream.height } : {}),
+        ...(stream.bitrate ? { BitRate: stream.bitrate } : {}) },
       { Index: 1, Type: 'Audio', IsDefault: true, DisplayTitle: '音频' },
     ],
     DefaultAudioStreamIndex: 1,
