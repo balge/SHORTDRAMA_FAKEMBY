@@ -177,7 +177,7 @@ function mediaSource(itemId, stream, index, ctx) {
     Name: stream.name || ('线路 ' + (index + 1)),
     ItemId: itemId,
     Protocol: 'Http', Type: 'Default',
-    Container: containerOf(stream.url),
+    Container: stream.container || containerOf(stream.url),
     IsRemote: true,
     Path: streamUrl, DirectStreamUrl: streamUrl, TranscodingUrl: streamUrl,
     SupportsDirectPlay: true, SupportsDirectStream: true, SupportsTranscoding: false,

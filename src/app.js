@@ -16,6 +16,7 @@ const { BundleUpdater } = require('./bundle-updater');
 const { sortStreams } = require('./quality');
 const { DataCache } = require('./cache');
 const { bucketWidth, ImageStore, sendImage } = require('./images');
+const { parseSampleAesPlaylist, decryptCencMp4 } = require('./cenc');
 
 let presets = { buildLibraries: () => [], genreOptionsOf: () => [] };
 let searchLib = { mergeSearchResults: (kw, per) => per.flatMap(p => p.items.map(i => ({ ...i, platform: p.platform }))) };
@@ -352,7 +353,28 @@ function createApp(opts = {}) {
     }
     return d;
   }
-  async function loadStreams(rec, epRec) {
+  // 播放解析缓存：红果 loadResource 要现算 CENC 分片计划（实测 PlaybackInfo
+  // 5–7 秒），同一集短时间重复 PlaybackInfo/stream 重解析纯浪费。缓存 10 分钟
+  // （与 streamSources 有效期一致），并发合并；上游签名过期时解密拉取失败会
+  // 主动失效重解析一次。
+  const streamCache = new Map(); // epKey -> {at, streams} / {promise}
+  const STREAM_CACHE_TTL = 10 * 60000;
+  async function loadStreams(rec, epRec, force = false) {
+    const cacheKey = (epRec && epRec.id) || (rec.id + ':' + ((epRec && epRec.epNumber) || 1));
+    const hit = streamCache.get(cacheKey);
+    if (!force && hit) {
+      if (hit.promise) return hit.promise;
+      if (Date.now() - hit.at < STREAM_CACHE_TTL) return hit.streams;
+    }
+    const promise = loadStreamsUncached(rec, epRec).then(streams => {
+      streamCache.set(cacheKey, { at: Date.now(), streams });
+      if (streamCache.size > 200) streamCache.delete(streamCache.keys().next().value);
+      return streams;
+    }, err => { streamCache.delete(cacheKey); throw err; });
+    streamCache.set(cacheKey, { promise });
+    return promise;
+  }
+  async function loadStreamsUncached(rec, epRec) {
     let epLink = rec.link, epNumber = 1;
     if (epRec) { epLink = epRec.epLink || rec.link; epNumber = epRec.epNumber || 1; }
     let result;
@@ -371,12 +393,95 @@ function createApp(opts = {}) {
         const body = dataMatch[2]
           ? Buffer.from(dataMatch[3], 'base64')
           : Buffer.from(decodeURIComponent(dataMatch[3]), 'utf8');
-        return { name: s.name || '线路', url, headers: {}, dataBody: body,
+        const stream = { name: s.name || '线路', url, headers: {}, dataBody: body,
           dataContentType: dataMatch[1] || 'application/vnd.apple.mpegurl' };
+        // SAMPLE-AES fMP4（红果）：SenPlayer 等不认，服务端解密成明文 MP4 下发
+        const cenc = parseSampleAesPlaylist(body.toString('utf8'));
+        if (cenc) { stream.cenc = cenc; stream.container = 'mp4'; }
+        return stream;
       }
       return { name: s.name || '线路', url,
         headers: { ...(s.customHeaders || {}), ...(s.headers || {}) } };
     }));
+  }
+  // 解密媒体缓存：整集明文 MP4 落盘（单集约 10MB），Range 播放/拖动靠它；
+  // 上限 1GB LRU、24 小时过期，写时清理。
+  const mediaCacheDir = path.join(dataDir, 'media-cache');
+  const mediaInflight = new Map();
+  function pruneMediaCache() {
+    try {
+      const files = fs.readdirSync(mediaCacheDir)
+        .map(f => { const p = path.join(mediaCacheDir, f); const st = fs.statSync(p); return { p, size: st.size, mtime: st.mtimeMs }; })
+        .sort((a, b) => a.mtime - b.mtime);
+      let total = files.reduce((a, f) => a + f.size, 0);
+      for (const f of files) {
+        if (Date.now() - f.mtime > 24 * 3600000 || total > 1024 * 1024 * 1024) {
+          fs.rmSync(f.p, { force: true });
+          total -= f.size;
+        }
+      }
+    } catch {}
+  }
+  async function decryptedMediaFile(itemId, source, rec, epRec) {
+    const file = path.join(mediaCacheDir,
+      crypto.createHash('sha1').update(itemId).digest('hex') + '.mp4');
+    try {
+      const st = fs.statSync(file);
+      if (st.size > 0 && Date.now() - st.mtimeMs < 24 * 3600000) return file;
+    } catch {}
+    if (mediaInflight.has(file)) return mediaInflight.get(file);
+    const job = (async () => {
+      let lastErr;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const cenc = source.cenc;
+          const r = await fetch(cenc.mediaUrl, {
+            headers: source.headers || {}, signal: AbortSignal.timeout(120000),
+          });
+          if (!r.ok) throw new Error('upstream ' + r.status);
+          const buf = Buffer.from(await r.arrayBuffer());
+          decryptCencMp4(buf, cenc.key);
+          fs.mkdirSync(mediaCacheDir, { recursive: true });
+          const tmp = file + '.tmp-' + process.pid;
+          fs.writeFileSync(tmp, buf);
+          fs.renameSync(tmp, file);
+          pruneMediaCache();
+          return file;
+        } catch (e) {
+          lastErr = e;
+          // 签名 URL 可能过期：失效播放解析缓存，重解析一次再试
+          if (attempt === 0 && rec) {
+            const streams = await loadStreams(rec, epRec, true).catch(() => []);
+            const fresh = streams.find(s => s.cenc);
+            if (fresh) { source = fresh; continue; }
+          }
+          throw lastErr;
+        }
+      }
+      throw lastErr;
+    })();
+    mediaInflight.set(file, job);
+    try { return await job; } finally { mediaInflight.delete(file); }
+  }
+  function serveFileRange(req, res, file, contentType) {
+    const size = fs.statSync(file).size;
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    let start = 0, end = size - 1, status = 200;
+    if (range && (range[1] || range[2])) {
+      start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+      end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+      if (start > end || start >= size) {
+        res.writeHead(416, { 'content-range': 'bytes */' + size });
+        return res.end();
+      }
+      status = 206;
+    }
+    const headers = { 'content-type': contentType, 'content-length': end - start + 1,
+      'accept-ranges': 'bytes', 'cache-control': 'no-store' };
+    if (status === 206) headers['content-range'] = 'bytes ' + start + '-' + end + '/' + size;
+    res.writeHead(status, headers);
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file, { start, end }).pipe(res);
   }
   async function aggregateSearch(keyword) {
     const merged = await cache.fetch('search:' + keyword.trim().toLowerCase(), 'search', SEARCH_TTL,
@@ -1057,7 +1162,7 @@ function createApp(opts = {}) {
       const streams = await loadStreams(seriesRec, epRec);
       const sources = streams.map((s, i) => {
         const ms = E.mediaSource(m[1], s, i, ctx);
-        streamSources.set(ms.Id, { url: s.url, headers: s.headers, dataBody: s.dataBody, dataContentType: s.dataContentType, at: Date.now() });
+        streamSources.set(ms.Id, { url: s.url, headers: s.headers, dataBody: s.dataBody, dataContentType: s.dataContentType, cenc: s.cenc, at: Date.now() });
         return ms;
       });
       return send(res, 200, {
@@ -1078,6 +1183,17 @@ function createApp(opts = {}) {
         source = streams[idx] || streams[0];
       }
       const playCtx = { itemId: m[1], sourceId: sourceId || (m[1] + '-src-0'), token: ctx.token };
+      if (source.cenc) {
+        // SAMPLE-AES：服务端解密成明文 MP4（落盘缓存）Range 下发；
+        // 解密失败回退改写播放列表（AVPlayer 系客户端仍可播）。
+        try {
+          const { seriesRec, epRec } = await resolvePlayable(rec);
+          const file = await decryptedMediaFile(m[1], source, seriesRec, epRec);
+          return serveFileRange(req, res, file, 'video/mp4');
+        } catch (e) {
+          console.error('[cenc] 解密下发失败，回退播放列表', e && e.message);
+        }
+      }
       if (source.dataBody) {
         const ct = source.dataContentType || 'application/vnd.apple.mpegurl';
         const text = /mpegurl/i.test(ct) ? source.dataBody.toString('utf8') : '';
