@@ -78,3 +78,15 @@ test('好包更新切换新版', async () => {
   assert.equal(r.updated, true, JSON.stringify(r));
   assert.equal(app.runtime.get('fixture.shortdrama').meta.version, '3.0.0');
 });
+
+test('重启后 md5 未变也要重新加载模块（运行时为空不能 upToDate）', async () => {
+  const app2 = createApp({ dataDir: path.join(tmp, 'data'), panelPassword: 'pw' });
+  try {
+    assert.equal(app2.runtime.get('fixture.shortdrama'), undefined);
+    const r = await app2.updater.checkAndUpdate();
+    assert.equal(r.updated, true, JSON.stringify(r));
+    assert.ok(app2.runtime.get('fixture.shortdrama'));
+    const again = await app2.updater.checkAndUpdate();
+    assert.equal(again.upToDate, true);
+  } finally { app2.store.close(); }
+});

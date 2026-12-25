@@ -15,6 +15,7 @@ class BundleUpdater {
     this.state = store.configGet('bundleState', { md5: null, version: null, updatedAt: null, lastError: null, lastCheckAt: null });
     this.timer = null;
     this.checking = false;
+    this.loadedMd5 = null; // 本进程已加载进运行时的包 md5（重启后为空）
   }
 
   status() { return { ...this.state, checking: this.checking }; }
@@ -68,7 +69,12 @@ class BundleUpdater {
     try {
       const remoteMd5 = (await this.fetchText(cfg.bundleMd5Url)).trim().split(/\s+/)[0].toLowerCase();
       if (!/^[a-f0-9]{32}$/.test(remoteMd5)) throw new Error('远端 md5 格式异常');
-      if (!force && remoteMd5 === this.state.md5) { this.saveState(); return { upToDate: true, md5: remoteMd5 }; }
+      // md5 没变且本进程已加载才算 upToDate；重启后运行时是空的，
+      // 即使 md5 与落盘状态一致也要重新拉包加载，否则库全空。
+      if (!force && remoteMd5 === this.state.md5 && this.loadedMd5 === remoteMd5) {
+        this.saveState(); return { upToDate: true, md5: remoteMd5 };
+      }
+      const alreadyVerified = remoteMd5 === this.state.md5;
 
       if (cfg.bundleEncUrl) {
         const r = await fetch(cfg.bundleEncUrl, { signal: AbortSignal.timeout(60000) });
@@ -87,11 +93,13 @@ class BundleUpdater {
       const bundle = await dr.json();
       if (!bundle || !Array.isArray(bundle.modules)) throw new Error('解密结果格式异常');
 
-      const loaded = await this.selfTest(bundle); // 失败抛错，旧版保留
+      // 同 md5 之前已自检通过（重启恢复场景）跳过自检，加快启动
+      if (!alreadyVerified) await this.selfTest(bundle); // 失败抛错，旧版保留
 
       // 切换：先加载新模块，再移除包里已不存在的旧模块
       const before = new Set(this.runtime.list().map(m => m.id));
-      for (const m of bundle.modules) this.runtime.loadSource(m.source, { file: m.file });
+      const loaded = bundle.modules.map(m => this.runtime.loadSource(m.source, { file: m.file }));
+      this.loadedMd5 = remoteMd5;
       for (const id of before) if (!loaded.includes(id)) this.runtime.remove(id);
 
       this.state = {
