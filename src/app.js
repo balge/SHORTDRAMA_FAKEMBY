@@ -15,6 +15,7 @@ const zlib = require('zlib');
 const { BundleUpdater } = require('./bundle-updater');
 const { sortStreams } = require('./quality');
 const { DataCache } = require('./cache');
+const { bucketWidth, ImageStore, sendImage } = require('./images');
 
 let presets = { buildLibraries: () => [], genreOptionsOf: () => [] };
 let searchLib = { mergeSearchResults: (kw, per) => per.flatMap(p => p.items.map(i => ({ ...i, platform: p.platform }))) };
@@ -52,7 +53,8 @@ function createApp(opts = {}) {
   const { WidgetRuntime } = require('./runtime');
   const runtime = new WidgetRuntime({ dataDir });
   const streamSources = new Map(); // sourceId -> {url, headers, at}
-  const libCoverCache = new Map(); // libId -> {at, urls, pngs:Map<width,Buffer>}（书架封面 PNG 缓存，海报 URL 另落盘）
+  const libCoverCache = new Map(); // libId -> {at, urls}（书架封面海报 URL；成品图走 imageStore 落盘）
+  const imageStore = new ImageStore(path.join(dataDir, 'image-cache'));
   const libCoverInflight = new Map();
   const registeredSeries = new Map(); // seriesId -> 指纹，已注册未变化不重复写库
   const registeredDetails = new Map(); // seriesId -> 分集指纹，详情未变化不重复注册 500 集
@@ -170,7 +172,7 @@ function createApp(opts = {}) {
     if (start === 0 && !Object.keys(extraParams).length) {
       const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 16);
       if (urls.length) {
-        libCoverCache.set(lib.id, { at: Date.now(), urls, pngs: new Map() });
+        libCoverCache.set(lib.id, { at: Date.now(), urls });
         cache.put('cover:' + lib.id, 'cover', urls, COVER_TTL);
       }
     }
@@ -191,7 +193,7 @@ function createApp(opts = {}) {
     if (!hit) {
       const saved = cache.peek('cover:' + lib.id);
       if (saved && saved.value && saved.value.length) {
-        hit = { at: saved.updatedAt, urls: saved.value, pngs: new Map() };
+        hit = { at: saved.updatedAt, urls: saved.value };
         libCoverCache.set(lib.id, hit);
       }
     }
@@ -209,11 +211,11 @@ function createApp(opts = {}) {
           } catch {}
         }
         urls = urls.slice(0, 16);
-        libCoverCache.set(lib.id, { at: Date.now(), urls, pngs: new Map() });
+        libCoverCache.set(lib.id, { at: Date.now(), urls });
         if (urls.length) cache.put('cover:' + lib.id, 'cover', urls, COVER_TTL);
         return urls;
       } catch {
-        if (!hit) libCoverCache.set(lib.id, { at: Date.now(), urls: [], pngs: new Map() });
+        if (!hit) libCoverCache.set(lib.id, { at: Date.now(), urls: [] });
         return (hit && hit.urls) || [];
       } finally { libCoverInflight.delete(lib.id); }
     })();
@@ -399,20 +401,17 @@ function createApp(opts = {}) {
       UserData: E.userDataOf(store, ctx.userId, lib.id),
     };
   }
-  // 占位封面 PNG（Emby 客户端不支持 SVG 展示，生成图一律 PNG）
-  async function sendPlaceholder(res, title, subtitle) {
-    const png = await placeholderPng(title, subtitle);
-    res.writeHead(200, {
-      'content-type': 'image/png',
-      'content-length': png.length,
-      'cache-control': 'public, max-age=86400',
-    });
-    res.end(png);
+  // 占位封面 PNG（Emby 客户端不支持 SVG 展示，生成图一律 PNG/JPEG）
+  async function sendPlaceholder(req, res, title, subtitle) {
+    const img = await imageStore.get('placeholder|' + title + '|' + (subtitle || ''), async () => ({
+      buf: await placeholderPng(title, subtitle), ct: 'image/png',
+    }));
+    return sendImage(req, res, img);
   }
 
   // 抓远程图片（SSRF 防护）；失败返回 null。
   // content-type 不可信：围观 CDN 返回 application/octet-stream，按文件魔数嗅探为准。
-  async function fetchImage(url, maxBytes = 10 * 1024 * 1024) {
+  async function fetchImage(url, maxBytes = 6 * 1024 * 1024) {
     let u;
     try { u = new URL(url); } catch { return null; }
     if (!/^https?:$/.test(u.protocol)) return null;
@@ -428,7 +427,7 @@ function createApp(opts = {}) {
       } catch { return null; }
     }
     try {
-      const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000), redirect: 'follow' });
+      const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10000), redirect: 'follow' });
       if (!r.ok) return null;
       const buf = Buffer.from(await r.arrayBuffer());
       if (buf.length > maxBytes) return null;
@@ -438,53 +437,50 @@ function createApp(opts = {}) {
       return { buf, ct };
     } catch { return null; }
   }
-  // 海报内存缓存+缩略图：此前每张海报都回源抓原图（可达 1MB、HEIC 还要客户端解），
-  // 详情页海报/背景重复抓。按 URL+宽度缓存，超宽缩到客户端要的尺寸转 JPEG。
-  const imageCache = new Map(); // key -> {buf, ct, at}
-  let imageCacheBytes = 0;
-  async function proxyImage(res, url, { width = 800 } = {}) {
-    const key = url + '|' + width;
-    const hit = imageCache.get(key);
-    if (hit && Date.now() - hit.at < 6 * 3600000) {
-      imageCache.delete(key); imageCache.set(key, hit); // LRU 刷新
-      res.writeHead(200, { 'content-type': hit.ct, 'content-length': hit.buf.length, 'cache-control': 'public, max-age=86400' });
-      res.end(hit.buf);
-      return true;
-    }
-    const img = await fetchImage(url);
-    if (!img) return false;
-    let { buf, ct } = img;
-    try {
-      const normalized = await normalizePoster(buf); // HEIC -> JPEG，客户端不用自己解
-      const sharp = require('sharp');
-      const meta = await sharp(normalized).metadata();
-      if (meta.width && (meta.width > width || ct === 'image/heic')) {
-        buf = await sharp(normalized)
-          .resize({ width: Math.min(width, meta.width), withoutEnlargement: true })
-          .jpeg({ quality: 82 }).toBuffer();
-        ct = 'image/jpeg';
-      } else if (normalized !== buf) { buf = normalized; ct = 'image/jpeg'; }
-    } catch { /* 转码失败发原图，不拖垮封面 */ }
-    imageCache.set(key, { buf, ct, at: Date.now() });
-    imageCacheBytes += buf.length;
-    while (imageCache.size > 160 || imageCacheBytes > 64 * 1024 * 1024) {
-      const oldest = imageCache.keys().next().value;
-      if (oldest === undefined) break;
-      imageCacheBytes -= imageCache.get(oldest).buf.length;
-      imageCache.delete(oldest);
-    }
-    res.writeHead(200, { 'content-type': ct, 'content-length': buf.length, 'cache-control': 'public, max-age=86400' });
-    res.end(buf);
-    return true;
+
+  // 海报缩略图：按宽度档位落盘缓存+请求合并+并发限流（见 images.js）。
+  // 首页慢的主因是体积：原图平均 65KB、库封面 930KB，一屏几十张走
+  // Tailscale 中继就是十几 MB。统一转 JPEG 压到几十 KB，客户端长缓存。
+  async function posterImage(url, width) {
+    const bucket = bucketWidth(width, 480);
+    return imageStore.get('poster|' + bucket + '|' + url, async () => {
+      const img = await fetchImage(url);
+      if (!img) return null;
+      try {
+        const normalized = await normalizePoster(img.buf); // HEIC -> JPEG
+        const sharp = require('sharp');
+        const meta = await sharp(normalized).metadata();
+        // 小图原样发省 CPU；大图/非 JPEG 一律缩到档位重编码
+        if (img.ct === 'image/jpeg' && normalized === img.buf &&
+            meta.width && meta.width <= bucket && img.buf.length <= 40 * 1024) {
+          return { buf: img.buf, ct: 'image/jpeg' };
+        }
+        const buf = await sharp(normalized)
+          .resize({ width: Math.min(bucket, meta.width || bucket), withoutEnlargement: true })
+          .jpeg({ quality: 78 }).toBuffer();
+        return { buf, ct: 'image/jpeg' };
+      } catch {
+        return img.ct === 'image/heic' ? null : { buf: img.buf, ct: img.ct };
+      }
+    });
   }
-  // 书架库封面 PNG：海报抓取后 sharp 合成立架（HEIC 本地转码），整图落盘缓存 6 小时。
-  // 候选不足五张时用同平台其他库的海报补位（如好看排行榜上游榜单为空、列表 0 条）。
-  async function libCoverPng(lib, { width = 1920 } = {}) {
-    const hit = libCoverCache.get(lib.id);
-    if (hit && hit.pngs && hit.pngs.has(width) && Date.now() - hit.at < COVER_TTL) {
-      return hit.pngs.get(width);
-    }
-    let urls = (hit && hit.urls && hit.urls.length) ? hit.urls : coverUrlsOf(lib);
+  async function proxyImage(req, res, url, { width = 480 } = {}) {
+    const img = await posterImage(url, width);
+    if (!img) return false;
+    return sendImage(req, res, img);
+  }
+  // 后台预热海报（首页列表返回后先抓前排，客户端请求时命中合并/缓存）
+  function prewarmPosters(urls, width = 480) {
+    const list = [...new Set((urls || []).filter(Boolean))].slice(0, 24);
+    if (!list.length) return;
+    setImmediate(() => {
+      for (const url of list) posterImage(url, width).catch(() => {});
+    });
+  }
+
+  // 书架库封面：候选海报 URL（不足五张用同平台其他库补位）
+  async function libCoverUrls(lib) {
+    let urls = coverUrlsOf(lib);
     if (urls.length < 5) {
       urls = await Promise.race([
         refreshLibCover(lib),
@@ -505,28 +501,38 @@ function createApp(opts = {}) {
         if (urls.length >= 8) break;
       }
     }
-    urls = urls.slice(0, 16);
-    // 生成图落盘缓存（key 含宽度/库名/海报 tag，改名或换海报自动失效，旧 SVG 缓存 key 不同自然失效）
-    const pngKey = 'cover-png1:' + lib.id + ':' + width + ':' + bookshelfTag(lib.name, lib.platform, urls);
-    const saved = cache.peek(pngKey);
-    if (saved && saved.fresh && saved.value && saved.value.png) {
-      const png = Buffer.from(saved.value.png, 'base64');
-      const cur = libCoverCache.get(lib.id) || { urls, pngs: new Map() };
-      cur.pngs = cur.pngs || new Map();
-      cur.pngs.set(width, png);
-      libCoverCache.set(lib.id, { ...cur, at: saved.updatedAt, urls });
-      return png;
+    return urls.slice(0, 16);
+  }
+  // 分批抓海报，凑够五张就停（此前 16 张全抓，冷封面白等一倍）
+  async function fetchShelfPosters(urls) {
+    const posters = [];
+    for (let i = 0; i < urls.length && posters.length < 5; i += 6) {
+      const batch = await Promise.all(
+        urls.slice(i, i + 6).map(url => fetchImage(url, 2 * 1024 * 1024).catch(() => null)));
+      for (const img of batch) if (img && posters.length < 5) posters.push(img.buf);
     }
-    // 海报并行抓取（候选放大到 16，失败自动换候选），取前五张成功的立架；HEIC 在合成时转码
-    const fetched = await Promise.all(urls.map(url => fetchImage(url, 2 * 1024 * 1024).catch(() => null)));
-    const posters = fetched.filter(Boolean).map(img => img.buf);
-    const png = await shelfPng(lib.name, lib.platform, posters, { width });
-    const cur = libCoverCache.get(lib.id) || { urls, pngs: new Map() };
-    cur.pngs = cur.pngs || new Map();
-    cur.pngs.set(width, png);
-    libCoverCache.set(lib.id, { ...cur, at: Date.now(), urls });
-    cache.put(pngKey, 'cover', { png: png.toString('base64'), posters: Math.min(5, posters.length) }, COVER_TTL);
-    return png;
+    return posters;
+  }
+  // 库封面成品图：按档位落盘。客户端版 JPEG（此前无视 maxWidth 恒发
+  // 1920 PNG，平均 930KB/张×17 库=15.8MB，首页图片慢的主因）；
+  // 面板缩略图保留 PNG 小图。
+  async function libCoverImage(lib, width, format = 'jpeg') {
+    const bucket = bucketWidth(width, 800);
+    const urls = await libCoverUrls(lib);
+    const key = 'shelf|' + format + '|' + bucket + '|' + lib.id + '|' +
+      bookshelfTag(lib.name, lib.platform, urls);
+    return imageStore.get(key, async () => {
+      const posters = await fetchShelfPosters(urls);
+      const png = await shelfPng(lib.name, lib.platform, posters, { width: bucket });
+      if (format === 'png') return { buf: png, ct: 'image/png' };
+      const buf = await require('sharp')(png).jpeg({ quality: 80 }).toBuffer();
+      return { buf, ct: 'image/jpeg' };
+    });
+  }
+  function prewarmLibCovers(libs) {
+    setImmediate(() => {
+      for (const lib of libs || []) libCoverImage(lib, 800).catch(() => {});
+    });
   }
 
   async function proxyStream(req, res, source) {
@@ -610,21 +616,10 @@ function createApp(opts = {}) {
       const panelCover = /^\/panel\/api\/libraries\/([^/]+)\/cover$/.exec(p);
       if (panelCover && method === 'GET') {
         const lib = libraryById(panelCover[1]);
-        if (!lib) return sendPlaceholder(res, '媒体库', '');
-        const etag = '"' + libCoverTag(lib) + '-thumb"';
-        if (req.headers['if-none-match'] === etag) {
-          res.writeHead(304, { etag, 'cache-control': 'private, max-age=86400' });
-          return res.end();
-        }
-        // 面板缩略图用小尺寸 PNG，列表打开快；Emby 端用 1920 高清版
-        const png = await libCoverPng(lib, { width: 640 });
-        res.writeHead(200, {
-          'content-type': 'image/png',
-          'content-length': png.length,
-          'cache-control': 'private, max-age=86400',
-          etag,
-        });
-        return res.end(png);
+        if (!lib) return sendPlaceholder(req, res, '媒体库', '');
+        // 面板缩略图 640 PNG，落盘缓存+ETag
+        const img = await libCoverImage(lib, 640, 'png');
+        return sendImage(req, res, img);
       }
       if (p === '/panel/api/cache/refresh' && method === 'POST') {
         const body = await readBody(req);
@@ -646,7 +641,7 @@ function createApp(opts = {}) {
       if (p === '/panel/api/cache/clear' && method === 'POST') {
         await readBody(req);
         const removed = cache.clear();
-        libCoverCache.clear();
+        libCoverCache.clear(); imageStore.clear();
         return send(res, 200, { ok: true, removed, cache: cache.status() });
       }
       if (p === '/panel/api/users' && method === 'POST') {
@@ -675,7 +670,7 @@ function createApp(opts = {}) {
       if (p === '/panel/api/bundle/check' && method === 'POST') {
         await readBody(req);
         const r = await updater.checkAndUpdate({ force: true });
-        cache.clear(); libCoverCache.clear(); // 模块更新后数据缓存全部失效
+        cache.clear(); libCoverCache.clear(); imageStore.clear(); // 模块更新后缓存全部失效
         return send(res, 200, r);
       }
       if (p === '/panel/api/modules/import' && method === 'POST') {
@@ -683,7 +678,7 @@ function createApp(opts = {}) {
         if (!body.source) return send(res, 400, { error: '缺少 source' });
         try {
           const id = runtime.loadSource(String(body.source), { file: body.file || 'panel-import.js' });
-          cache.clear(); libCoverCache.clear();
+          cache.clear(); libCoverCache.clear(); imageStore.clear();
           return send(res, 200, { ok: true, id });
         } catch (e) { return send(res, 400, { error: e.message }); }
       }
@@ -720,7 +715,9 @@ function createApp(opts = {}) {
     if (p === '/Users') return send(res, 200, [userObject(user)]);
     if ((m = /^\/Users\/([^/]+)$/.exec(p))) return send(res, 200, userObject(user));
     if (/^\/Users\/[^/]+\/Views$/.test(p)) {
-      const items = enabledLibraries().map(l => viewItem(l, ctx));
+      const libs = enabledLibraries();
+      prewarmLibCovers(libs); // 首页库封面后台预生成，客户端拉图时命中缓存/合并
+      const items = libs.map(l => viewItem(l, ctx));
       return send(res, 200, { Items: items, TotalRecordCount: items.length });
     }
     if (p === '/Library/VirtualFolders' || p === '/Library/MediaFolders') {
@@ -802,6 +799,7 @@ function createApp(opts = {}) {
         const mapped = items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx));
         // 后台预取前几部详情（冷详情是模块实调，最慢；用户点开前先热缓存）
         if (start === 0 && !Object.keys(extra).length) {
+          prewarmPosters(items.map(it => E.posterOf(it)));
           const top = items.slice(0, 3).map(it => registerSeries(lib, it));
           setImmediate(async () => {
             for (const rec of top) {
@@ -823,6 +821,10 @@ function createApp(opts = {}) {
             items.push(...page.map(it => E.seriesItem(it, registerSeries(l, it), ctx)));
           } catch {}
         }
+        prewarmPosters(items.map(it => {
+          const rec = store.getItem(it.Id);
+          return rec && rec.meta && rec.meta.poster;
+        }));
         return send(res, 200, { Items: items.slice(0, limit), TotalRecordCount: items.length });
       }
       return send(res, 200, { Items: [], TotalRecordCount: 0 });
@@ -898,28 +900,25 @@ function createApp(opts = {}) {
       // 媒体库封面：书架风格生成图（海报立架上，整图缓存）
       const lib = libraryById(m[1]);
       if (lib) {
-        const png = await libCoverPng(lib);
-        res.writeHead(200, {
-          'content-type': 'image/png',
-          'content-length': png.length,
-          'cache-control': 'public, max-age=86400',
-        });
-        return res.end(png);
+        // 尊重客户端 maxWidth（此前恒发 1920 PNG，首页 15.8MB 的主因）
+        const wantW = Number(q.get('maxWidth') || q.get('width') || 0) || 800;
+        const img = await libCoverImage(lib, Math.min(1920, Math.max(240, wantW)));
+        return sendImage(req, res, img);
       }
       // 题材封面：生成图
       if (m[1].startsWith('sd-genre-')) {
         const g = E.parseGenreId(m[1]);
-        return sendPlaceholder(res, (g && g.v) || '题材', '');
+        return sendPlaceholder(req, res, (g && g.v) || '题材', '');
       }
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, null);
       const meta = rec.meta || {};
       const url = m[2] === 'Backdrop' ? (meta.backdrop || meta.poster) : (meta.poster || meta.backdrop);
       const wantW = Number(q.get('maxWidth') || q.get('width') || 0) ||
-        (m[2] === 'Backdrop' ? 1280 : 800);
+        (m[2] === 'Backdrop' ? 1080 : 480);
       const width = Math.min(1600, Math.max(100, wantW));
-      if (url && await proxyImage(res, url, { width })) return;
-      return sendPlaceholder(res, rec.title || meta.seriesTitle || '短剧', rec.platform || '');
+      if (url && await proxyImage(req, res, url, { width })) return;
+      return sendPlaceholder(req, res, rec.title || meta.seriesTitle || '短剧', rec.platform || '');
     }
 
     // 播放
@@ -1046,7 +1045,7 @@ function createApp(opts = {}) {
     return item;
   }
 
-  return { server, store, runtime, updater, cache, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
+  return { server, store, runtime, updater, cache, imageStore, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
 }
 
 module.exports = { createApp, VERSION, DEFAULT_BUNDLE_CONFIG };

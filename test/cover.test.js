@@ -88,10 +88,18 @@ test('Views 库条目带 Primary tag，库封面图片 200', async () => {
     assert.ok(lib.ImageTags && lib.ImageTags.Primary, lib.Name + ' 缺 Primary tag');
     const img = await get('/Items/' + lib.Id + '/Images/Primary?tag=' + lib.ImageTags.Primary + '&maxWidth=400');
     assert.equal(img.status, 200, lib.Name);
-    assert.equal(img.headers.get('content-type'), 'image/png', lib.Name + ' 库封面应为 PNG');
+    // 客户端版库封面 JPEG 且尊重 maxWidth（此前恒发 1920 PNG 平均 930KB，首页慢主因）
+    assert.equal(img.headers.get('content-type'), 'image/jpeg', lib.Name + ' 库封面应为 JPEG');
+    assert.match(img.headers.get('cache-control') || '', /immutable/);
+    const etag = img.headers.get('etag');
+    assert.ok(etag, lib.Name + ' 应带 ETag');
     const buf = Buffer.from(await img.arrayBuffer());
-    assert.ok(isPng(buf), lib.Name + ' 库封面应为 PNG 魔数');
     assert.ok(buf.length > 200, lib.Name + ' 图片过小');
+    const sharp = require('sharp');
+    assert.ok((await sharp(buf).metadata()).width <= 480, lib.Name + ' 应按 maxWidth 分档缩图');
+    const cached = await fetch(base + '/Items/' + lib.Id + '/Images/Primary?maxWidth=400',
+      { headers: { 'x-emby-token': token, 'if-none-match': etag } });
+    assert.equal(cached.status, 304, lib.Name + ' ETag 命中应 304');
   }
   // 库详情按 Id 拉取同样带封面 tag
   const detail = await (await get('/Users/' + userId + '/Items/' + views.Items[0].Id)).json();
