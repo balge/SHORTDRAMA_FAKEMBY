@@ -213,9 +213,27 @@ function createApp(opts = {}) {
     }).filter(x => x.rec.widgetId);
   }
 
+  // 反代（frp/nginx HTTPS）后拼绝对 URL 要尊重 X-Forwarded-Proto/Host，
+  // 否则 PlaybackInfo 的 DirectStreamUrl 是 http://，播放器要多跟一次跳转。
+  // 转发头可被直连客户端伪造，只在显式开启 TRUST_PROXY 时信任（部署在
+  // 可信反代后才开）；默认关，局域网直连行为不变。proto/host 都做白名单校验，
+  // 防 Host 头注入污染返回的 URL。
+  const trustProxy = opts.trustProxy ?? /^(1|true|yes)$/i.test(process.env.TRUST_PROXY || '');
+  const validHost = h => typeof h === 'string' &&
+    (/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$/.test(h) ||
+     /^\[[0-9a-fA-F:]+\](:\d{1,5})?$/.test(h));
+  const firstHeader = v => (Array.isArray(v) ? v[0] : String(v || '')).split(',')[0].trim();
   function ctxFor(req, userId) {
-    const host = (req && req.headers.host) || '127.0.0.1';
-    return { serverId, serverUrl: 'http://' + host, store, userId };
+    let proto = 'http';
+    let host = req && req.headers.host;
+    if (req && trustProxy) {
+      const fwdProto = firstHeader(req.headers['x-forwarded-proto']).toLowerCase();
+      if (fwdProto === 'http' || fwdProto === 'https') proto = fwdProto;
+      const fwdHost = firstHeader(req.headers['x-forwarded-host']);
+      if (validHost(fwdHost)) host = fwdHost;
+    }
+    if (!validHost(host)) host = '127.0.0.1';
+    return { serverId, serverUrl: proto + '://' + host, proto, store, userId };
   }
 
   // ---------- HTTP 基础 ----------
@@ -348,7 +366,8 @@ function createApp(opts = {}) {
       }
       loginFailures.delete(ip);
       const cookie = crypto.createHmac('sha256', secret).update('panel').digest('hex');
-      return send(res, 200, { ok: true }, { 'set-cookie': 'sdf_panel=' + cookie + '; HttpOnly; Path=/; SameSite=Lax' });
+      const secure = ctx0.proto === 'https' ? '; Secure' : '';
+      return send(res, 200, { ok: true }, { 'set-cookie': 'sdf_panel=' + cookie + '; HttpOnly; Path=/; SameSite=Lax' + secure });
     }
     if (p.startsWith('/panel/api/')) {
       if (!panelAuthed(req)) return send(res, 401, { error: '未登录面板' });

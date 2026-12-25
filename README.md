@@ -52,6 +52,7 @@ PANEL_PASSWORD=强密码 TOKEN_SECRET=随机串 node server.js
 | `UPDATE_INTERVAL_MIN` | `360` | 模块包轮询间隔（分钟），0 关闭 |
 | `MODULE_DIR` | 空 | 本地明文模块目录（自备模块/开发用，启动时加载其中 .js） |
 | `STREAM_PROXY` | `auto` | `auto`=带防盗链头才代理，`always`/`never` |
+| `TRUST_PROXY` | 空（关） | 部署在可信反代（nginx/frp HTTPS）后设 `1`，拼播放等绝对 URL 时尊重 `X-Forwarded-Proto`/`X-Forwarded-Host`；直连局域网不要开，防转发头伪造 |
 | `EMBY_USERNAME` / `EMBY_PASSWORD` | 空 | 预置一个 Emby 账号 |
 
 ## 模块包构建与解密服务（维护者）

@@ -12,5 +12,6 @@ services:
       BUNDLE_MD5_URL: "${BUNDLE_MD5_URL:-}"
       BUNDLE_ENC_URL: "${BUNDLE_ENC_URL:-}"
       DECRYPT_URL: "${DECRYPT_URL:-}"
+      TRUST_PROXY: "${TRUST_PROXY:-}"
     volumes:
       - ./data:/data

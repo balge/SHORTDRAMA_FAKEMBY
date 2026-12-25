@@ -5,8 +5,10 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/runtime.test.js test/bundle.test.js test/presets.test.js test/search.test.js test/e2e.test.js test/update.test.js"
+    "test": "node --test test/runtime.test.js test/bundle.test.js test/presets.test.js test/search.test.js test/e2e.test.js test/update.test.js test/proxy.test.js"
   },
-  "engines": { "node": ">=22.5" },
+  "engines": {
+    "node": ">=22.5"
+  },
   "license": "MIT"
 }
