@@ -103,9 +103,9 @@ test('面板库封面路由：登录态可拉 SVG，未登录拦截', async () =
 
   const cover = await fetch(base + lib.coverUrl, { headers: { cookie } });
   assert.equal(cover.status, 200);
-  assert.match(cover.headers.get('content-type'), /image\/svg\+xml/);
-  const svg = await cover.text();
-  assert.ok(svg.includes('<svg') && svg.includes(lib.name));
+  assert.equal(cover.headers.get('content-type'), 'image/png');
+  const png = Buffer.from(await cover.arrayBuffer());
+  assert.ok(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), '面板封面应为 PNG');
 });
 
 test('面板缓存手动刷新与清理', async () => {

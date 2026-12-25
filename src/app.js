@@ -10,7 +10,7 @@ const path = require('path');
 const { openStore } = require('./store');
 const E = require('./emby');
 const { panelHtml } = require('./panel');
-const { placeholderSvg, placeholderTag, bookshelfSvg, bookshelfTag } = require('./cover');
+const { placeholderPng, placeholderTag, shelfPng, bookshelfTag, sniffImageType } = require('./cover');
 const { BundleUpdater } = require('./bundle-updater');
 const { sortStreams } = require('./quality');
 const { DataCache } = require('./cache');
@@ -51,7 +51,7 @@ function createApp(opts = {}) {
   const { WidgetRuntime } = require('./runtime');
   const runtime = new WidgetRuntime({ dataDir });
   const streamSources = new Map(); // sourceId -> {url, headers, at}
-  const libCoverCache = new Map(); // libId -> {at, urls, svg}（书架封面生成图缓存，海报 URL 另落盘）
+  const libCoverCache = new Map(); // libId -> {at, urls, pngs:Map<width,Buffer>}（书架封面 PNG 缓存，海报 URL 另落盘）
   const libCoverInflight = new Map();
   // 数据缓存（落盘 SQLite）：列表 15 分钟、榜单 30 分钟、详情 1 小时、搜索 5 分钟；
   // 过期先返旧数据后台刷新；播放解析不缓存（签名过期）；封面 6 小时。
@@ -165,9 +165,9 @@ function createApp(opts = {}) {
     }
     // 顺手记库封面海报：第一页前五部有海报的剧（无筛选条件时），立在书架上
     if (start === 0 && !Object.keys(extraParams).length) {
-      const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 8);
+      const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 16);
       if (urls.length) {
-        libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
+        libCoverCache.set(lib.id, { at: Date.now(), urls, pngs: new Map() });
         cache.put('cover:' + lib.id, 'cover', urls, COVER_TTL);
       }
     }
@@ -188,7 +188,7 @@ function createApp(opts = {}) {
     if (!hit) {
       const saved = cache.peek('cover:' + lib.id);
       if (saved && saved.value && saved.value.length) {
-        hit = { at: saved.updatedAt, urls: saved.value, svg: '' };
+        hit = { at: saved.updatedAt, urls: saved.value, pngs: new Map() };
         libCoverCache.set(lib.id, hit);
       }
     }
@@ -197,13 +197,20 @@ function createApp(opts = {}) {
     if (libCoverInflight.has(lib.id)) return libCoverInflight.get(lib.id);
     const job = (async () => {
       try {
-        const items = await callList(lib, 1);
-        const urls = [...new Set(items.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 8);
-        libCoverCache.set(lib.id, { at: Date.now(), urls, svg: '' });
+        let items = await callList(lib, 1);
+        let urls = [...new Set(items.map(it => E.posterOf(it)).filter(Boolean))];
+        if (urls.length < 8) {
+          try {
+            const page2 = await callList(lib, 2);
+            urls = [...new Set([...urls, ...page2.map(it => E.posterOf(it)).filter(Boolean)])];
+          } catch {}
+        }
+        urls = urls.slice(0, 16);
+        libCoverCache.set(lib.id, { at: Date.now(), urls, pngs: new Map() });
         if (urls.length) cache.put('cover:' + lib.id, 'cover', urls, COVER_TTL);
         return urls;
       } catch {
-        if (!hit) libCoverCache.set(lib.id, { at: Date.now(), urls: [], svg: '' });
+        if (!hit) libCoverCache.set(lib.id, { at: Date.now(), urls: [], pngs: new Map() });
         return (hit && hit.urls) || [];
       } finally { libCoverInflight.delete(lib.id); }
     })();
@@ -365,17 +372,19 @@ function createApp(opts = {}) {
       UserData: E.userDataOf(store, ctx.userId, lib.id),
     };
   }
-  function sendPlaceholder(res, title, subtitle) {
-    const svg = placeholderSvg(title, subtitle);
+  // 占位封面 PNG（Emby 客户端不支持 SVG 展示，生成图一律 PNG）
+  async function sendPlaceholder(res, title, subtitle) {
+    const png = await placeholderPng(title, subtitle);
     res.writeHead(200, {
-      'content-type': 'image/svg+xml; charset=utf-8',
-      'content-length': Buffer.byteLength(svg),
+      'content-type': 'image/png',
+      'content-length': png.length,
       'cache-control': 'public, max-age=86400',
     });
-    res.end(svg);
+    res.end(png);
   }
 
-  // 抓远程图片（SSRF 防护）；失败返回 null
+  // 抓远程图片（SSRF 防护）；失败返回 null。
+  // content-type 不可信：围观 CDN 返回 application/octet-stream，按文件魔数嗅探为准。
   async function fetchImage(url, maxBytes = 10 * 1024 * 1024) {
     let u;
     try { u = new URL(url); } catch { return null; }
@@ -393,10 +402,12 @@ function createApp(opts = {}) {
     }
     try {
       const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000), redirect: 'follow' });
-      const ct = r.headers.get('content-type') || '';
-      if (!r.ok || !/^image\//i.test(ct)) return null;
+      if (!r.ok) return null;
       const buf = Buffer.from(await r.arrayBuffer());
       if (buf.length > maxBytes) return null;
+      const ct = sniffImageType(buf) || ((r.headers.get('content-type') || '').startsWith('image/')
+        ? r.headers.get('content-type') : '');
+      if (!ct) return null;
       return { buf, ct };
     } catch { return null; }
   }
@@ -408,35 +419,56 @@ function createApp(opts = {}) {
     res.end(img.buf);
     return true;
   }
-  // 书架库封面 SVG：海报抓取后 data URI 内嵌立在架上，整图缓存
-  async function libBookshelfSvg(lib, { maxPosterBytes = 350 * 1024 } = {}) {
+  // 书架库封面 PNG：海报抓取后 sharp 合成立架（HEIC 本地转码），整图落盘缓存 6 小时。
+  // 候选不足五张时用同平台其他库的海报补位（如好看排行榜上游榜单为空、列表 0 条）。
+  async function libCoverPng(lib, { width = 1920 } = {}) {
     const hit = libCoverCache.get(lib.id);
-    if (hit && hit.svg && Date.now() - hit.at < COVER_TTL) return hit.svg;
+    if (hit && hit.pngs && hit.pngs.has(width) && Date.now() - hit.at < COVER_TTL) {
+      return hit.pngs.get(width);
+    }
     let urls = (hit && hit.urls && hit.urls.length) ? hit.urls : coverUrlsOf(lib);
-    if (!urls.length) {
+    if (urls.length < 5) {
       urls = await Promise.race([
         refreshLibCover(lib),
-        new Promise(r => setTimeout(() => r([]), 8000)),
-      ]).catch(() => []);
+        new Promise(r => setTimeout(() => r(urls), 8000)),
+      ]).catch(() => urls);
     }
-    // 生成图落盘缓存（key 含库名/海报 tag，改名或换海报自动失效），重启后面板封面秒出
-    const svgKey = 'cover-svg2:' + lib.id + ':' + maxPosterBytes + ':' + bookshelfTag(lib.name, lib.platform, urls);
-    const savedSvg = cache.peek(svgKey);
-    if (savedSvg && savedSvg.fresh && typeof savedSvg.value === 'string') {
-      libCoverCache.set(lib.id, { at: savedSvg.updatedAt, urls, svg: savedSvg.value });
-      return savedSvg.value;
+    if (urls.length < 5) {
+      const others = candidateLibraries().filter(l => l.id !== lib.id && l.platform === lib.platform);
+      for (const other of others) {
+        let otherUrls = coverUrlsOf(other);
+        if (!otherUrls.length) {
+          otherUrls = await Promise.race([
+            refreshLibCover(other),
+            new Promise(r => setTimeout(() => r([]), 8000)),
+          ]).catch(() => []);
+        }
+        urls = [...new Set([...urls, ...otherUrls])];
+        if (urls.length >= 8) break;
+      }
     }
-    // 海报并行抓取（限单张大小，避免整图过大），取前五张成功的立架
-    const fetched = await Promise.all(urls.map(url => fetchImage(url, maxPosterBytes).catch(() => null)));
-    // HEIC 海报（红果/抖音签名图）多数浏览器与播放器不渲染，嵌进书架会整图发暗；
-    // 过滤后退渐变书架图保标题可见。条目海报代理不滤，iOS 端原生可解 HEIC。
-    const posters = fetched.filter(img => img && !/heic|heif/i.test(img.ct)).slice(0, 5)
-      .map(img => `data:${img.ct};base64,${img.buf.toString('base64')}`);
-    const svg = bookshelfSvg(lib.name, lib.platform, posters);
-    const cur = libCoverCache.get(lib.id) || { urls };
-    libCoverCache.set(lib.id, { ...cur, at: Date.now(), urls, svg });
-    cache.put(svgKey, 'cover', svg, COVER_TTL);
-    return svg;
+    urls = urls.slice(0, 16);
+    // 生成图落盘缓存（key 含宽度/库名/海报 tag，改名或换海报自动失效，旧 SVG 缓存 key 不同自然失效）
+    const pngKey = 'cover-png1:' + lib.id + ':' + width + ':' + bookshelfTag(lib.name, lib.platform, urls);
+    const saved = cache.peek(pngKey);
+    if (saved && saved.fresh && saved.value && saved.value.png) {
+      const png = Buffer.from(saved.value.png, 'base64');
+      const cur = libCoverCache.get(lib.id) || { urls, pngs: new Map() };
+      cur.pngs = cur.pngs || new Map();
+      cur.pngs.set(width, png);
+      libCoverCache.set(lib.id, { ...cur, at: saved.updatedAt, urls });
+      return png;
+    }
+    // 海报并行抓取（候选放大到 16，失败自动换候选），取前五张成功的立架；HEIC 在合成时转码
+    const fetched = await Promise.all(urls.map(url => fetchImage(url, 2 * 1024 * 1024).catch(() => null)));
+    const posters = fetched.filter(Boolean).map(img => img.buf);
+    const png = await shelfPng(lib.name, lib.platform, posters, { width });
+    const cur = libCoverCache.get(lib.id) || { urls, pngs: new Map() };
+    cur.pngs = cur.pngs || new Map();
+    cur.pngs.set(width, png);
+    libCoverCache.set(lib.id, { ...cur, at: Date.now(), urls });
+    cache.put(pngKey, 'cover', { png: png.toString('base64'), posters: Math.min(5, posters.length) }, COVER_TTL);
+    return png;
   }
 
   async function proxyStream(req, res, source) {
@@ -526,15 +558,15 @@ function createApp(opts = {}) {
           res.writeHead(304, { etag, 'cache-control': 'private, max-age=86400' });
           return res.end();
         }
-        // 面板缩略图限海报大小，整图轻量，列表打开快；Emby 端仍用高清版
-        const svg = await libBookshelfSvg(lib, { maxPosterBytes: 250 * 1024 });
+        // 面板缩略图用小尺寸 PNG，列表打开快；Emby 端用 1920 高清版
+        const png = await libCoverPng(lib, { width: 640 });
         res.writeHead(200, {
-          'content-type': 'image/svg+xml; charset=utf-8',
-          'content-length': Buffer.byteLength(svg),
+          'content-type': 'image/png',
+          'content-length': png.length,
           'cache-control': 'private, max-age=86400',
           etag,
         });
-        return res.end(svg);
+        return res.end(png);
       }
       if (p === '/panel/api/cache/refresh' && method === 'POST') {
         const body = await readBody(req);
@@ -797,13 +829,13 @@ function createApp(opts = {}) {
       // 媒体库封面：书架风格生成图（海报立架上，整图缓存）
       const lib = libraryById(m[1]);
       if (lib) {
-        const svg = await libBookshelfSvg(lib);
+        const png = await libCoverPng(lib);
         res.writeHead(200, {
-          'content-type': 'image/svg+xml; charset=utf-8',
-          'content-length': Buffer.byteLength(svg),
+          'content-type': 'image/png',
+          'content-length': png.length,
           'cache-control': 'public, max-age=86400',
         });
-        return res.end(svg);
+        return res.end(png);
       }
       // 题材封面：生成图
       if (m[1].startsWith('sd-genre-')) {

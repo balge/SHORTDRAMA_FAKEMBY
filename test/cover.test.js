@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createApp } = require('../src/app');
-const { placeholderSvg, placeholderTag, bookshelfSvg, bookshelfTag } = require('../src/cover');
+const { placeholderPng, placeholderTag, shelfPng, bookshelfTag, sniffImageType, normalizePoster } = require('../src/cover');
 
 let base, app, token, userId, tmp;
 before(async () => {
@@ -35,30 +35,50 @@ after(() => { app.server.close(); app.store.close(); fs.rmSync(tmp, { recursive:
 
 const get = p => fetch(base + p, { headers: { 'x-emby-token': token } });
 
-test('生成图：竖版 SVG、转义、tag 稳定', () => {
-  const svg = placeholderSvg('红果<漫剧>&"', '红果');
-  assert.ok(svg.startsWith('<svg'));
-  assert.ok(svg.includes('width="600" height="900"'));
-  assert.ok(!svg.includes('<漫剧>'));
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const isPng = buf => Buffer.isBuffer(buf) && buf.subarray(0, 8).equals(PNG_MAGIC);
+
+test('生成图：竖版占位 PNG、tag 稳定', async () => {
+  const png = await placeholderPng('红果<漫剧>&"', '红果');
+  assert.ok(isPng(png), '占位封面应为 PNG');
+  assert.ok(png.length > 1000);
   assert.equal(placeholderTag('红果漫剧', '红果'), placeholderTag('红果漫剧', '红果'));
   assert.notEqual(placeholderTag('红果漫剧', '红果'), placeholderTag('抖音真人剧', '抖音'));
 });
 
-test('书架封面 style_shelf_1：1920×1080 虚化底+黑遮罩+左上标题+底栏五海报', () => {
-  const posters = Array.from({ length: 5 }, (_, i) => 'data:image/jpeg;base64,AAAA' + i);
-  const svg = bookshelfSvg('红果漫剧', '红果', posters);
-  assert.ok(svg.includes('width="1920" height="1080"'));
-  assert.ok(svg.includes('feGaussianBlur'));
-  assert.ok(svg.includes('opacity="0.3"'));
-  assert.ok(svg.includes('红果漫剧'));
-  assert.ok(svg.includes('SHORT DRAMA'));
-  assert.equal((svg.match(/clipPath/g) || []).length, 10); // 五格圆角裁剪（开闭各一）
-  for (const p of posters) assert.ok(svg.includes(p));
-  const bare = bookshelfSvg('红果漫剧', '红果', []);
-  assert.ok(!bare.includes('<image'));
-  assert.ok(bare.includes('红果漫剧'));
+test('图片魔数嗅探：octet-stream 也能认（围观 CDN）', () => {
+  assert.equal(sniffImageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0])), 'image/jpeg');
+  assert.equal(sniffImageType(PNG_MAGIC), 'image/png');
+  const heicHead = Buffer.concat([Buffer.from([0, 0, 0, 0x1c]), Buffer.from('ftypheic')]);
+  assert.equal(sniffImageType(heicHead), 'image/heic');
+  assert.equal(sniffImageType(Buffer.from('not an image at all')), '');
+});
+
+test('HEIC 海报转码：红果签名 HEIC 转 JPEG 后可嵌入', async () => {
+  const heic = Buffer.from(fs.readFileSync(path.join(__dirname, 'fixtures/poster.heic.b64'), 'utf8'), 'base64');
+  assert.equal(sniffImageType(heic), 'image/heic');
+  const jpg = await normalizePoster(heic);
+  assert.equal(sniffImageType(jpg), 'image/jpeg');
+  assert.ok(jpg.length > 1000);
+});
+
+test('书架封面 style_shelf_1：1920×1080 PNG、HEIC 海报立架、无海报渐变兜底', async () => {
+  const heic = Buffer.from(fs.readFileSync(path.join(__dirname, 'fixtures/poster.heic.b64'), 'utf8'), 'base64');
+  const png = await shelfPng('红果漫剧', '红果', [heic, heic, heic, heic, heic]);
+  assert.ok(isPng(png), '书架封面应为 PNG（Emby 客户端不支持 SVG）');
+  const sharp = require('sharp');
+  const meta = await sharp(png).metadata();
+  assert.equal(meta.width, 1920);
+  assert.equal(meta.height, 1080);
+  const thumb = await shelfPng('红果漫剧', '红果', [heic], { width: 640 });
+  assert.ok(isPng(thumb));
+  assert.equal((await sharp(thumb).metadata()).width, 640);
+  const bare = await shelfPng('好看排行榜', '好看', []);
+  assert.ok(isPng(bare), '无海报也应有渐变书架 PNG，不空封面');
+  const bad = await shelfPng('坏图库', '测试', [Buffer.from('garbage')]);
+  assert.ok(isPng(bad), '坏海报应跳过不拖垮整图');
   assert.notEqual(bookshelfTag('红果漫剧', '红果', ['a']), bookshelfTag('红果漫剧', '红果', ['b']));
-  assert.equal(bookshelfSvg('红果漫剧', '红果', []), bare, '同库生成图应确定一致');
+  assert.ok(bookshelfTag('红果漫剧', '红果', []).startsWith('shelf-png-'), 'tag 带 png 版本，旧 SVG 缓存失效');
 });
 
 test('Views 库条目带 Primary tag，库封面图片 200', async () => {
@@ -68,8 +88,9 @@ test('Views 库条目带 Primary tag，库封面图片 200', async () => {
     assert.ok(lib.ImageTags && lib.ImageTags.Primary, lib.Name + ' 缺 Primary tag');
     const img = await get('/Items/' + lib.Id + '/Images/Primary?tag=' + lib.ImageTags.Primary + '&maxWidth=400');
     assert.equal(img.status, 200, lib.Name);
-    assert.match(img.headers.get('content-type') || '', /^image\//);
+    assert.equal(img.headers.get('content-type'), 'image/png', lib.Name + ' 库封面应为 PNG');
     const buf = Buffer.from(await img.arrayBuffer());
+    assert.ok(isPng(buf), lib.Name + ' 库封面应为 PNG 魔数');
     assert.ok(buf.length > 200, lib.Name + ' 图片过小');
   }
   // 库详情按 Id 拉取同样带封面 tag
