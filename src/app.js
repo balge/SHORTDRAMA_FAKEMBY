@@ -10,6 +10,7 @@ const path = require('path');
 const { openStore } = require('./store');
 const E = require('./emby');
 const { panelHtml } = require('./panel');
+const { placeholderSvg, placeholderTag } = require('./cover');
 const { BundleUpdater } = require('./bundle-updater');
 
 let presets = { buildLibraries: () => [], genreOptionsOf: () => [] };
@@ -50,7 +51,10 @@ function createApp(opts = {}) {
   const listCache = new Map();   // key -> {at, items}
   const detailCache = new Map(); // seriesId -> {at, detail}
   const streamSources = new Map(); // sourceId -> {url, headers, at}
+  const libCoverCache = new Map(); // libId -> {at, url}（url 为空表示暂无海报，用生成图）
+  const libCoverInflight = new Map();
   const LIST_TTL = 5 * 60000, DETAIL_TTL = 10 * 60000;
+  const COVER_TTL = 6 * 3600000, COVER_RETRY_TTL = 10 * 60000;
 
   // 本地明文模块目录（开发/自备模块；生产走加密包）
   const moduleDir = opts.moduleDir || process.env.MODULE_DIR || '';
@@ -155,7 +159,38 @@ function createApp(opts = {}) {
       }
       if (items.length < 5) break;
     }
+    // 顺手记库封面：第一页第一部有海报的剧（无筛选条件时）
+    if (start === 0 && !Object.keys(extraParams).length) {
+      const first = out.find(it => E.posterOf(it));
+      if (first) libCoverCache.set(lib.id, { at: Date.now(), url: E.posterOf(first) });
+    }
     return { total: out.length, items: out.slice(start, start + limit) };
+  }
+  // 库封面：优先库内第一部剧海报（缓存 6 小时），无海报/平台不可达回退生成图
+  function libCoverTag(lib) {
+    const hit = libCoverCache.get(lib.id);
+    if (hit && hit.url) return crypto.createHash('sha1').update(hit.url).digest('hex').slice(0, 12);
+    return placeholderTag(lib.name, lib.platform);
+  }
+  function refreshLibCover(lib) {
+    const hit = libCoverCache.get(lib.id);
+    const ttl = hit && hit.url ? COVER_TTL : COVER_RETRY_TTL;
+    if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.url || '');
+    if (libCoverInflight.has(lib.id)) return libCoverInflight.get(lib.id);
+    const job = (async () => {
+      try {
+        const items = await callList(lib, 1);
+        const first = items.find(it => E.posterOf(it));
+        const url = first ? E.posterOf(first) : '';
+        libCoverCache.set(lib.id, { at: Date.now(), url });
+        return url;
+      } catch {
+        if (!hit) libCoverCache.set(lib.id, { at: Date.now(), url: '' });
+        return (hit && hit.url) || '';
+      } finally { libCoverInflight.delete(lib.id); }
+    })();
+    libCoverInflight.set(lib.id, job);
+    return job;
   }
   function registerSeries(lib, item) {
     const link = String(item.link || item.id);
@@ -296,37 +331,50 @@ function createApp(opts = {}) {
     };
   }
   function viewItem(lib, ctx) {
+    refreshLibCover(lib).catch(() => {}); // 后台刷新封面，不阻塞库列表
     return {
       Name: lib.name, ServerId: serverId, Id: lib.id, Type: 'CollectionFolder',
       MediaType: 'Video', IsFolder: true, CollectionType: 'tvshows',
-      ImageTags: {}, UserData: E.userDataOf(store, ctx.userId, lib.id),
+      ImageTags: { Primary: libCoverTag(lib) },
+      UserData: E.userDataOf(store, ctx.userId, lib.id),
     };
   }
+  function sendPlaceholder(res, title, subtitle) {
+    const svg = placeholderSvg(title, subtitle);
+    res.writeHead(200, {
+      'content-type': 'image/svg+xml; charset=utf-8',
+      'content-length': Buffer.byteLength(svg),
+      'cache-control': 'public, max-age=86400',
+    });
+    res.end(svg);
+  }
 
+  // 成功返回 true；失败返回 false 且不写响应，调用方回退生成图（不返回破图）
   async function proxyImage(res, url) {
     let u;
-    try { u = new URL(url); } catch { return send(res, 404, null); }
-    if (!/^https?:$/.test(u.protocol)) return send(res, 404, null);
+    try { u = new URL(url); } catch { return false; }
+    if (!/^https?:$/.test(u.protocol)) return false;
     const host = u.hostname.toLowerCase();
     const isPrivate = h => h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') ||
       /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(h) || h === '::1';
-    if (isPrivate(host)) return send(res, 404, null);
+    if (isPrivate(host)) return false;
     if (!net.isIP(host)) {
       try {
         const addrs = await dns.lookup(host, { all: true });
-        if (addrs.some(a => isPrivate(a.address))) return send(res, 404, null);
-      } catch { return send(res, 404, null); }
+        if (addrs.some(a => isPrivate(a.address))) return false;
+      } catch { return false; }
     }
     try {
       const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000), redirect: 'follow' });
       const ct = r.headers.get('content-type') || '';
-      if (!r.ok || !/^image\//i.test(ct)) return send(res, 404, null);
+      if (!r.ok || !/^image\//i.test(ct)) return false;
       const buf = Buffer.from(await r.arrayBuffer());
-      if (buf.length > 10 * 1024 * 1024) return send(res, 404, null);
+      if (buf.length > 10 * 1024 * 1024) return false;
       res.writeHead(200, { 'content-type': ct, 'content-length': buf.length, 'cache-control': 'public, max-age=86400' });
       res.end(buf);
-    } catch { send(res, 404, null); }
+      return true;
+    } catch { return false; }
   }
 
   async function proxyStream(req, res, source) {
@@ -491,7 +539,8 @@ function createApp(opts = {}) {
       }
       const items = options.filter(o => !o.dynamic && o.name && o.name !== '全部').map(o => ({
         Name: o.name, ServerId: serverId, Id: E.genreId(o.paramName, o.value), Type: 'Genre',
-        ImageTags: {}, UserData: E.userDataOf(store, user.id, E.genreId(o.paramName, o.value)),
+        ImageTags: { Primary: placeholderTag(o.name, lib.platform) },
+        UserData: E.userDataOf(store, user.id, E.genreId(o.paramName, o.value)),
       }));
       return send(res, 200, { Items: items, TotalRecordCount: items.length });
     }
@@ -571,7 +620,9 @@ function createApp(opts = {}) {
       const hints = results.slice(0, 50).map(({ item, rec }) => ({
         ItemId: rec.id, Id: rec.id, Name: item.title || item.name, Type: 'Series',
         MediaType: 'Video', ProductionYear: undefined,
-        PrimaryImageTag: E.posterOf(item) ? 'poster' : undefined,
+        PrimaryImageTag: E.posterOf(item)
+          ? crypto.createHash('sha1').update(E.posterOf(item)).digest('hex').slice(0, 12)
+          : placeholderTag(item.title || item.name, rec.platform),
       }));
       return send(res, 200, { SearchHints: hints, TotalRecordCount: hints.length });
     }
@@ -620,17 +671,38 @@ function createApp(opts = {}) {
       return send(res, 200, { Items: page, TotalRecordCount: items.length });
     }
     if ((m = /^\/(?:Users\/[^/]+\/)?Items\/([^/]+)$/.exec(p))) {
+      const lib = libraryById(m[1]);
+      if (lib) return send(res, 200, viewItem(lib, ctx));
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, { error: 'not found' });
       const item = await itemForRecord(rec, ctx, true);
       return item ? send(res, 200, item) : send(res, 404, { error: 'not found' });
     }
     if ((m = /^\/Items\/([^/]+)\/Images\/(Primary|Backdrop)(?:\/\d+)?$/.exec(p))) {
+      // 媒体库封面：第一部剧海报（缓存），取不到回退生成图
+      const lib = libraryById(m[1]);
+      if (lib) {
+        let url = (libCoverCache.get(lib.id) || {}).url || '';
+        if (!url) {
+          url = await Promise.race([
+            refreshLibCover(lib),
+            new Promise(r => setTimeout(() => r(''), 8000)),
+          ]).catch(() => '');
+        }
+        if (url && await proxyImage(res, url)) return;
+        return sendPlaceholder(res, lib.name, lib.platform);
+      }
+      // 题材封面：生成图
+      if (m[1].startsWith('sd-genre-')) {
+        const g = E.parseGenreId(m[1]);
+        return sendPlaceholder(res, (g && g.v) || '题材', '');
+      }
       const rec = store.getItem(m[1]);
-      const meta = (rec && rec.meta) || {};
+      if (!rec) return send(res, 404, null);
+      const meta = rec.meta || {};
       const url = m[2] === 'Backdrop' ? (meta.backdrop || meta.poster) : (meta.poster || meta.backdrop);
-      if (!url) return send(res, 404, null);
-      return proxyImage(res, url);
+      if (url && await proxyImage(res, url)) return;
+      return sendPlaceholder(res, rec.title || meta.seriesTitle || '短剧', rec.platform || '');
     }
 
     // 播放

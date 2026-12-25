@@ -1,6 +1,7 @@
 'use strict';
 // VideoItem / episodeItems -> Emby Item 映射。短剧以剧集为主，季固定第 1 季（模块自带 season 时尊重）。
 const crypto = require('crypto');
+const { placeholderTag } = require('./cover');
 
 const TICKS = 10000000;
 const sha = (s, n = 24) => crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, n);
@@ -78,7 +79,8 @@ function baseFields(item, ctx) {
     PremiereDate: item.releaseDate && /^\d{4}-\d{2}-\d{2}/.test(item.releaseDate) ? item.releaseDate : undefined,
     CommunityRating: item.rating ? Number(item.rating) || undefined : undefined,
     Genres: genresOf(item),
-    ImageTags: poster ? { Primary: sha(poster, 12) } : {},
+    // 无海报也给 Primary tag，图片端点回退生成图，保证不空封面
+    ImageTags: { Primary: poster ? sha(poster, 12) : placeholderTag(clean(item.title || item.name) || '短剧') },
     BackdropImageTags: backdrop ? [sha(backdrop, 12)] : [],
     RunTimeTicks: runtimeTicksOf(item),
   };

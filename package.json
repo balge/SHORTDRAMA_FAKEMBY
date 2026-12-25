@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/runtime.test.js test/bundle.test.js test/presets.test.js test/search.test.js test/e2e.test.js test/update.test.js test/proxy.test.js test/defaults.test.js"
+    "test": "node --test test/runtime.test.js test/bundle.test.js test/presets.test.js test/search.test.js test/e2e.test.js test/update.test.js test/proxy.test.js test/defaults.test.js test/cover.test.js"
   },
   "engines": {
     "node": ">=22.5"
