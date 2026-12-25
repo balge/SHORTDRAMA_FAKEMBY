@@ -88,3 +88,38 @@ test('大 JSON 响应 gzip', async () => {
   assert.equal(body.TotalRecordCount, 120);
   assert.ok(r.status === 200);
 });
+
+test('缓存内存层命中不读 SQLite 解析大 JSON', async () => {
+  const { DataCache } = require('../src/cache');
+  const c = new DataCache(app.store);
+  await c.fetch('perf:mem', 'list', 60000, async () => ({ items: [1, 2, 3] }));
+  const orig = app.store.cacheGet;
+  let reads = 0;
+  app.store.cacheGet = k => { reads++; return orig(k); };
+  try {
+    assert.deepEqual((await c.fetch('perf:mem', 'list', 60000, async () => ({ items: [] }))).items, [1, 2, 3]);
+    assert.equal(reads, 0, '内存命中不应再读库');
+  } finally { app.store.cacheGet = orig; }
+});
+
+test('不完整结果不落缓存（搜索超时平台不污染）', async () => {
+  const { DataCache } = require('../src/cache');
+  const c = new DataCache(app.store);
+  let n = 0;
+  const loader = async () => ({ items: [++n], complete: n > 1 });
+  const opt = { shouldCache: v => v.complete };
+  assert.equal((await c.fetch('perf:partial', 'search', 60000, loader, opt)).complete, false);
+  assert.equal((await c.fetch('perf:partial', 'search', 60000, loader, opt)).complete, true);
+  assert.equal((await c.fetch('perf:partial', 'search', 60000, loader, opt)).items[0], 2, '完整结果才命中缓存');
+});
+
+test('全量预热跑完并记录状态', async () => {
+  const st = await app.warmHomepage('test');
+  assert.equal(st.running, false);
+  assert.ok(st.libsTotal >= 1 && st.libsDone === st.libsTotal);
+  assert.ok(st.lastAt > 0);
+});
+
+test('keep-alive 长连接开启', () => {
+  assert.ok(app.server.keepAliveTimeout >= 60000);
+});

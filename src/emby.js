@@ -69,13 +69,15 @@ function userDataOf(store, userId, itemId, map) {
   };
 }
 
-function baseFields(item, ctx) {
+function baseFields(item, ctx, lite = false) {
   const poster = posterOf(item);
   const backdrop = backdropOf(item);
+  const overview = clean(item.description || item.overview);
   return {
     Name: clean(item.title || item.name) || '未命名',
     ServerId: ctx.serverId,
-    Overview: clean(item.description || item.overview) || undefined,
+    // 列表简介截断：全文在详情页给。长简介是列表体积大头（50 条 45KB+）
+    Overview: overview ? overview.slice(0, lite ? 120 : 800) : undefined,
     ProductionYear: yearOf(item),
     PremiereDate: item.releaseDate && /^\d{4}-\d{2}-\d{2}/.test(item.releaseDate) ? item.releaseDate : undefined,
     CommunityRating: item.rating ? Number(item.rating) || undefined : undefined,
@@ -88,8 +90,8 @@ function baseFields(item, ctx) {
 }
 
 // 列表/搜索结果 -> Series（短剧默认剧集；mediaType=movie 时 Movie）
-function seriesItem(item, rec, ctx) {
-  const fields = baseFields(item, ctx);
+function seriesItem(item, rec, ctx, { lite = false } = {}) {
+  const fields = baseFields(item, ctx, lite);
   const isMovie = String(item.mediaType || '').toLowerCase() === 'movie';
   const out = {
     ...fields,
@@ -106,6 +108,7 @@ function seriesItem(item, rec, ctx) {
     out.RecursiveItemCount = item.episodeItems.length;
   }
   if (rec.platform) out.Overview = [fields.Overview, '来源：' + rec.platform].filter(Boolean).join('\n');
+  if (lite) { delete out.Status; }
   return out;
 }
 
@@ -145,7 +148,7 @@ function episodeItem(seriesRec, detail, ep, index, ctx) {
     Type: 'Episode', MediaType: 'Video', IsFolder: false,
     IndexNumber: epNumber, ParentIndexNumber: season,
     ParentId: seasonId(seriesRec.id, season),
-    SeasonId: seasonId(seriesRec.id, season), SeasonName: '第 ' + season + ' 季',
+    SeasonId: seasonId(seriesRec.id, season),
     SeriesId: seriesRec.id, SeriesName: clean(detail && detail.title),
     ImageTags: { Primary: primaryTag },
     SeriesPrimaryImageTag: primaryTag,

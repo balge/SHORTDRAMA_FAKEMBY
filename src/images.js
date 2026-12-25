@@ -23,7 +23,7 @@ class ImageStore {
     this.ttlMs = opts.ttlMs || 7 * 24 * 3600000;
     this.maxBytes = opts.maxBytes || 300 * 1024 * 1024;
     this.maxFiles = opts.maxFiles || 3000;
-    this.concurrency = opts.concurrency || 6;
+    this.concurrency = opts.concurrency || 10;
     this.mem = new Map(); // key -> {buf, ct, etag, at}
     this.memBytes = 0;
     this.memMaxBytes = opts.memMaxBytes || 64 * 1024 * 1024;

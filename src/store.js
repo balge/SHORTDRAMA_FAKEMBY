@@ -11,7 +11,7 @@ function openStore(dataDir) {
   // WAL + NORMAL：默认 journal=delete/synchronous=FULL 时每次写都 fsync，
   // NAS 机械盘上单次写 ~15ms，详情页批量注册分集会慢到数秒。WAL 下写合并刷盘，
   // 断电最多丢最近一笔未刷事务（进度/缓存类数据可接受），换数量级写入性能。
-  try { db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;'); } catch {}
+  try { db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-32000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;'); } catch {}
   db.exec(`
     CREATE TABLE IF NOT EXISTS users(
       id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
@@ -35,6 +35,14 @@ function openStore(dataDir) {
     CREATE INDEX IF NOT EXISTS idx_data_cache_access ON data_cache(last_access);
   `);
 
+  const _prepare = db.prepare.bind(db);
+  const _stmtCache = new Map();
+  db.prepare = sql => {
+    let st = _stmtCache.get(sql);
+    if (!st) { st = _prepare(sql); _stmtCache.set(sql, st); }
+    return st;
+  };
+  const _sessionCache = new Map(); // tokenHash -> {user, until}，图片连发不逐张查库
   const hashPassword = (password, salt) =>
     crypto.scryptSync(String(password), salt, 64).toString('hex');
 
@@ -86,6 +94,8 @@ function openStore(dataDir) {
     userByToken(token) {
       if (!token) return null;
       const hash = crypto.createHash('sha256').update(String(token)).digest('hex');
+      const cached = _sessionCache.get(hash);
+      if (cached && cached.until > Date.now()) return cached.user;
       const r = db.prepare('SELECT * FROM sessions WHERE token_hash=?').get(hash);
       if (!r || r.expires_at < Date.now()) return null;
       // last_seen 节流更新：每请求写库是详情慢的帮凶之一，1 小时刷一次足够
@@ -93,9 +103,12 @@ function openStore(dataDir) {
         db.prepare('UPDATE sessions SET last_seen=?, expires_at=? WHERE token_hash=?')
           .run(Date.now(), Date.now() + 180 * 86400000, hash);
       }
-      return this.getUser(r.user_id);
+      const user = this.getUser(r.user_id);
+      if (user) _sessionCache.set(hash, { user, until: Date.now() + 60000 });
+      return user;
     },
     revokeUserSessions(userId) {
+      _sessionCache.clear();
       db.prepare('DELETE FROM sessions WHERE user_id=?').run(userId);
     },
     // ---- userdata ----
@@ -177,7 +190,7 @@ function openStore(dataDir) {
         db.prepare('UPDATE data_cache SET last_access=? WHERE key=?').run(Date.now(), String(key));
       }
       try {
-        return { value: JSON.parse(r.value), kind: r.kind, updatedAt: r.updated_at, expiresAt: r.expires_at };
+        return { value: JSON.parse(r.value), kind: r.kind, updatedAt: r.updated_at, expiresAt: r.expires_at, size: r.size };
       } catch { return null; }
     },
     cacheSet(key, kind, value, updatedAt, expiresAt) {
@@ -188,6 +201,7 @@ function openStore(dataDir) {
           size=excluded.size, updated_at=excluded.updated_at,
           expires_at=excluded.expires_at, last_access=excluded.last_access`)
         .run(String(key), String(kind), text, Buffer.byteLength(text), updatedAt, expiresAt, updatedAt);
+      return Buffer.byteLength(text);
     },
     cacheDeletePrefix(prefix) {
       if (!prefix) return db.prepare('DELETE FROM data_cache').run().changes;

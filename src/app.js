@@ -61,8 +61,8 @@ function createApp(opts = {}) {
   // 数据缓存（落盘 SQLite）：列表 15 分钟、榜单 30 分钟、详情 1 小时、搜索 5 分钟；
   // 过期先返旧数据后台刷新；播放解析不缓存（签名过期）；封面 6 小时。
   const cache = new DataCache(store);
-  const LIST_TTL = 15 * 60000, RANK_TTL = 30 * 60000;
-  const DETAIL_TTL = 60 * 60000, SEARCH_TTL = 5 * 60000;
+  const LIST_TTL = 30 * 60000, RANK_TTL = 60 * 60000;
+  const DETAIL_TTL = 6 * 3600000, SEARCH_TTL = 10 * 60000;
   const COVER_TTL = 6 * 3600000, COVER_RETRY_TTL = 10 * 60000;
   const isRankLib = lib => /榜|排行|rank|hot/i.test([lib.name, lib.entryTitle, lib.functionName].join(' '));
   const listTtlOf = lib => (isRankLib(lib) ? RANK_TTL : LIST_TTL);
@@ -100,7 +100,9 @@ function createApp(opts = {}) {
     }
     return t.replace(/短剧|漫剧/g, '') || meta.id;
   }
+  let libsMemo = null; // {at, libs}：每请求多次重建库表+读配置是纯浪费
   function candidateLibraries() {
+    if (libsMemo && Date.now() - libsMemo.at < 3000) return libsMemo.libs;
     const metas = runtime.list();
     const presetLibs = presets.buildLibraries(metas.map(m => ({
       id: m.id, title: m.title, modules: m.modules,
@@ -134,7 +136,9 @@ function createApp(opts = {}) {
       if (o) { if (o.enabled !== undefined) l.enabled = !!o.enabled; if (o.name) l.name = o.name; if (o.sort !== undefined) l.sort = Number(o.sort); }
       l.id = E.libraryId(l.key);
     }
-    return libs.sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name, 'zh'));
+    libs.sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name, 'zh'));
+    libsMemo = { at: Date.now(), libs };
+    return libs;
   }
   function entryFixedParams(entry) {
     const out = {};
@@ -157,9 +161,20 @@ function createApp(opts = {}) {
     }, { force });
   }
   async function listItems(lib, start, limit, extraParams = {}, { force = false } = {}) {
+    // 分页并行拉：此前逐页串行，冷库 Limit=50 要等 3-6 页×平台耗时（实测最高 5.2s）。
+    // 先拿第一页估页大小，再把其余页并发拉齐；每页各自走缓存。
+    const first = await callList(lib, 1, extraParams, { force });
+    const pages = [first];
+    const pageSize = Math.max(first.length, 1);
+    const needPages = Math.min(6, Math.max(1, Math.ceil((start + limit) / pageSize)));
+    if (first.length >= 5 && needPages > 1) {
+      const rest = await Promise.all(
+        Array.from({ length: needPages - 1 }, (_, i) =>
+          callList(lib, i + 2, extraParams, { force }).catch(() => [])));
+      pages.push(...rest);
+    }
     const out = []; const seen = new Set();
-    for (let page = 1; page <= 6 && out.length < start + limit; page++) {
-      const items = await callList(lib, page, extraParams, { force });
+    for (const items of pages) {
       if (!items.length) break;
       for (const it of items) {
         const link = it.link || it.id;
@@ -171,7 +186,10 @@ function createApp(opts = {}) {
     // 顺手记库封面海报：第一页前五部有海报的剧（无筛选条件时），立在书架上
     if (start === 0 && !Object.keys(extraParams).length) {
       const urls = [...new Set(out.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 16);
-      if (urls.length) {
+      // 封面 URL 只在过期后更新：榜单顺序一变就换 tag 会让客户端重拉、
+      // 服务端重生成书架图（实测 17 张封面热缓存仍要近 1s 就是它）。
+      const cur = libCoverCache.get(lib.id);
+      if (urls.length && (!cur || !cur.urls.length || Date.now() - cur.at > COVER_TTL)) {
         libCoverCache.set(lib.id, { at: Date.now(), urls });
         cache.put('cover:' + lib.id, 'cover', urls, COVER_TTL);
       }
@@ -290,7 +308,8 @@ function createApp(opts = {}) {
   }
   async function aggregateSearch(keyword) {
     const merged = await cache.fetch('search:' + keyword.trim().toLowerCase(), 'search', SEARCH_TTL,
-      () => aggregateSearchUncached(keyword));
+      () => aggregateSearchUncached(keyword),
+      { shouldCache: v => v && v.complete !== false }).then(v => (Array.isArray(v) ? v : v.items));
     return merged.map(({ item, platform, widgetId }) => {
       const lib = { widgetId, platform, id: undefined };
       const rec = registerSeries(lib, item);
@@ -304,17 +323,22 @@ function createApp(opts = {}) {
       const fn = meta && meta.meta.search && meta.meta.search.functionName;
       if (!fn) return { platform: lib.platform, widgetId: lib.widgetId, items: [] };
       try {
-        const r = await runtime.invoke(lib.widgetId, fn,
-          { keyword, page: 1 }, { timeoutMs: 45000 });
-        return { platform: lib.platform, widgetId: lib.widgetId, items: Array.isArray(r) ? r : [] };
-      } catch { return { platform: lib.platform, widgetId: lib.widgetId, items: [] }; }
+        // 单平台 8s 截止：聚合搜索此前等最慢平台（冷搜实测 4.1s），
+        // 超时平台本轮缺席但结果不落缓存，下次重试补齐。
+        const r = await Promise.race([
+          runtime.invoke(lib.widgetId, fn, { keyword, page: 1 }, { timeoutMs: 30000 }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('search-timeout')), 8000)),
+        ]);
+        return { platform: lib.platform, widgetId: lib.widgetId, items: Array.isArray(r) ? r : [], ok: true };
+      } catch { return { platform: lib.platform, widgetId: lib.widgetId, items: [], ok: false }; }
     }));
     const merged = searchLib.mergeSearchResults(keyword, perPlatform);
     // 只缓存可序列化结果，条目注册在命中后重做（保证 items 表始终有记录）
-    return merged.map(it => {
+    const items = merged.map(it => {
       const src = perPlatform.find(p => p.platform === it.platform) || perPlatform[0];
       return { item: it, platform: it.platform, widgetId: it.widgetId || (src && src.widgetId) };
     }).filter(x => x.widgetId);
+    return { items, complete: perPlatform.every(p => p.ok !== false) };
   }
 
   // 反代（frp/nginx HTTPS）后拼绝对 URL 要尊重 X-Forwarded-Proto/Host，
@@ -337,9 +361,17 @@ function createApp(opts = {}) {
       if (validHost(fwdHost)) host = fwdHost;
     }
     if (!validHost(host)) host = '127.0.0.1';
-    const userDataMap = userId
-      ? new Map(store.listUserData(userId).map(r => [r.itemId, r.data])) : null;
-    return { serverId, serverUrl: proto + '://' + host, proto, store, userId, userDataMap };
+    const ctx = { serverId, serverUrl: proto + '://' + host, proto, store, userId };
+    // userdata 整表懒加载：图片等不需要的请求不白查库
+    let map = null;
+    Object.defineProperty(ctx, 'userDataMap', {
+      get() {
+        if (!userId) return null;
+        if (!map) map = new Map(store.listUserData(userId).map(r => [r.itemId, r.data]));
+        return map;
+      },
+    });
+    return ctx;
   }
 
   // ---------- HTTP 基础 ----------
@@ -350,11 +382,17 @@ function createApp(opts = {}) {
     const outHeaders = { 'content-type': Buffer.isBuffer(body) ? 'application/octet-stream' : 'application/json; charset=utf-8', ...headers };
     // 大 JSON（选集列表可达数百 KB）gzip 后经 frp 传输快一个数量级
     const accept = String((res.req && res.req.headers['accept-encoding']) || '');
-    if (typeof data === 'string' && data.length > 8192 && /\bgzip\b/.test(accept) &&
+    if (typeof data === 'string' && data.length > 1024 &&
         /json|html|text/.test(outHeaders['content-type'])) {
-      data = zlib.gzipSync(data);
-      outHeaders['content-encoding'] = 'gzip';
-      outHeaders.vary = 'accept-encoding';
+      if (data.length > 8192 && /\bbr\b/.test(accept)) {
+        data = zlib.brotliCompressSync(data, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+        outHeaders['content-encoding'] = 'br';
+        outHeaders.vary = 'accept-encoding';
+      } else if (/\bgzip\b/.test(accept)) {
+        data = zlib.gzipSync(data, { level: 6 });
+        outHeaders['content-encoding'] = 'gzip';
+        outHeaders.vary = 'accept-encoding';
+      }
     }
     res.writeHead(code, outHeaders);
     res.end(data);
@@ -427,7 +465,7 @@ function createApp(opts = {}) {
       } catch { return null; }
     }
     try {
-      const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10000), redirect: 'follow' });
+      const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(6000), redirect: 'follow' });
       if (!r.ok) return null;
       const buf = Buffer.from(await r.arrayBuffer());
       if (buf.length > maxBytes) return null;
@@ -442,7 +480,8 @@ function createApp(opts = {}) {
   // 首页慢的主因是体积：原图平均 65KB、库封面 930KB，一屏几十张走
   // Tailscale 中继就是十几 MB。统一转 JPEG 压到几十 KB，客户端长缓存。
   async function posterImage(url, width) {
-    const bucket = bucketWidth(width, 480);
+    // 海报档位封顶 640：列表/详情小图用不上更大，体积经 TS 中继是真金白银
+    const bucket = Math.min(640, bucketWidth(width, 480));
     return imageStore.get('poster|' + bucket + '|' + url, async () => {
       const img = await fetchImage(url);
       if (!img) return null;
@@ -457,7 +496,7 @@ function createApp(opts = {}) {
         }
         const buf = await sharp(normalized)
           .resize({ width: Math.min(bucket, meta.width || bucket), withoutEnlargement: true })
-          .jpeg({ quality: 75 }).toBuffer();
+          .jpeg({ quality: 68 }).toBuffer();
         return { buf, ct: 'image/jpeg' };
       } catch {
         return img.ct === 'image/heic' ? null : { buf: img.buf, ct: img.ct };
@@ -517,7 +556,7 @@ function createApp(opts = {}) {
   // 1920 PNG，平均 930KB/张×17 库=15.8MB，首页图片慢的主因）；
   // 面板缩略图保留 PNG 小图。
   async function libCoverImage(lib, width, format = 'jpeg') {
-    const bucket = bucketWidth(width, 800);
+    const bucket = Math.min(640, bucketWidth(width, 800)); // 800 请求发 640，书架字仍清晰，体积省三成
     const urls = await libCoverUrls(lib);
     const key = 'shelf|' + format + '|' + bucket + '|' + lib.id + '|' +
       bookshelfTag(lib.name, lib.platform, urls);
@@ -564,6 +603,9 @@ function createApp(opts = {}) {
     }
   });
 
+  server.keepAliveTimeout = 65000; // 客户端连发几十张图复用连接，省握手
+  server.headersTimeout = 66000;
+
   async function route(req, res) {
     const url = new URL(req.url, 'http://localhost');
     let p = decodeURIComponent(url.pathname);
@@ -608,7 +650,7 @@ function createApp(opts = {}) {
             cacheTtlMinutes: Math.round(listTtlOf(l) / 60000),
             cachedAt: (cache.peek('list:' + l.key + '|1|{}') || {}).updatedAt || null,
           })),
-          cache: cache.status(),
+          cache: cache.status(), warm: warmState, images: imageStore.stats,
         });
       }
       // 面板库封面缩略图：走面板 cookie 鉴权，img 标签同源自动带 cookie
@@ -655,7 +697,7 @@ function createApp(opts = {}) {
         const body = await readBody(req);
         const overrides = store.configGet('libraryOverrides', {});
         for (const l of body.libraries || []) overrides[l.key] = { enabled: !!l.enabled, name: l.name, sort: Number(l.sort) };
-        store.configSet('libraryOverrides', overrides);
+        store.configSet('libraryOverrides', overrides); libsMemo = null;
         libCoverCache.clear(); // 库名变化后书架图重生成；列表数据缓存保留
         return send(res, 200, { ok: true });
       }
@@ -669,7 +711,7 @@ function createApp(opts = {}) {
       }
       if (p === '/panel/api/bundle/check' && method === 'POST') {
         await readBody(req);
-        const r = await updater.checkAndUpdate({ force: true });
+        const r = await updater.checkAndUpdate({ force: true }); libsMemo = null;
         cache.clear(); libCoverCache.clear(); imageStore.clear(); // 模块更新后缓存全部失效
         return send(res, 200, r);
       }
@@ -677,7 +719,7 @@ function createApp(opts = {}) {
         const body = await readBody(req);
         if (!body.source) return send(res, 400, { error: '缺少 source' });
         try {
-          const id = runtime.loadSource(String(body.source), { file: body.file || 'panel-import.js' });
+          const id = runtime.loadSource(String(body.source), { file: body.file || 'panel-import.js' }); libsMemo = null;
           cache.clear(); libCoverCache.clear(); imageStore.clear();
           return send(res, 200, { ok: true, id });
         } catch (e) { return send(res, 400, { error: e.message }); }
@@ -756,16 +798,15 @@ function createApp(opts = {}) {
         const rows = store.listUserData(user.id)
           .filter(r => Number(r.data.PlaybackPositionTicks || 0) > 0 && !r.data.Played)
           .slice(0, limit);
-        const items = [];
-        const seenSeries = new Set();
+        const seenSeries = new Set(); const recs = [];
         for (const r of rows) {
           const rec = store.getItem(r.itemId);
           if (!rec) continue;
           const seriesKey = rec.kind === 'episode' ? rec.parentId : rec.id;
           if (seenSeries.has(seriesKey)) continue;
-          seenSeries.add(seriesKey);
-          items.push(await itemForRecord(rec, ctx));
+          seenSeries.add(seriesKey); recs.push(rec);
         }
+        const items = await Promise.all(recs.map(rec => itemForRecord(rec, ctx).catch(() => null)));
         return send(res, 200, { Items: items.filter(Boolean), TotalRecordCount: items.length });
       }
       const ids = q.get('Ids');
@@ -781,7 +822,7 @@ function createApp(opts = {}) {
       if (searchTerm) {
         const results = await aggregateSearch(searchTerm);
         const items = results.slice(start, start + limit)
-          .map(({ item, rec }) => E.seriesItem(item, rec, ctx));
+          .map(({ item, rec }) => E.seriesItem(item, rec, ctx, { lite: true }));
         return send(res, 200, { Items: items, TotalRecordCount: results.length });
       }
       const parentId = q.get('ParentId');
@@ -796,7 +837,7 @@ function createApp(opts = {}) {
           }
         }
         const { total, items } = await listItems(lib, start, limit, extra);
-        const mapped = items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx));
+        const mapped = items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx, { lite: true }));
         // 后台预取前几部详情（冷详情是模块实调，最慢；用户点开前先热缓存）
         if (start === 0 && !Object.keys(extra).length) {
           prewarmPosters(items.map(it => E.posterOf(it)));
@@ -814,13 +855,13 @@ function createApp(opts = {}) {
       if (sub === 'Latest' || !parentId) {
         // 首页 Latest：取前几个启用库的第一页合并
         const libs = enabledLibraries().slice(0, parentId ? 1 : 4);
-        const items = [];
-        for (const l of libs) {
+        const perLib = await Promise.all(libs.map(async l => {
           try {
             const { items: page } = await listItems(l, 0, Math.ceil(limit / libs.length));
-            items.push(...page.map(it => E.seriesItem(it, registerSeries(l, it), ctx)));
-          } catch {}
-        }
+            return page.map(it => E.seriesItem(it, registerSeries(l, it), ctx, { lite: true }));
+          } catch { return []; }
+        }));
+        const items = perLib.flat();
         prewarmPosters(items.map(it => {
           const rec = store.getItem(it.Id);
           return rec && rec.meta && rec.meta.poster;
@@ -843,22 +884,24 @@ function createApp(opts = {}) {
       return send(res, 200, { SearchHints: hints, TotalRecordCount: hints.length });
     }
     if (p === '/Shows/NextUp') {
-      const items = [];
+      const seen = new Set(); const jobs = [];
       for (const r of store.listUserData(user.id)) {
         const rec = store.getItem(r.itemId);
-        if (!rec || rec.kind !== 'episode') continue;
+        if (!rec || rec.kind !== 'episode' || seen.has(rec.parentId)) continue;
+        seen.add(rec.parentId);
         const seriesRec = store.getItem(rec.parentId);
-        if (!seriesRec) continue;
+        if (seriesRec) jobs.push({ rec, seriesRec });
+        if (jobs.length >= 20) break;
+      }
+      const items = (await Promise.all(jobs.map(async ({ rec, seriesRec }) => {
         const detail = await loadDetail(seriesRec).catch(() => null);
         const eps = (detail && detail.episodeItems) || [];
         const next = eps[(rec.epIndex ?? 0) + 1];
-        if (next) {
-          const item = E.episodeItem(seriesRec, detail, next, (rec.epIndex ?? 0) + 1, ctx);
-          delete item._ep;
-          items.push(item);
-        }
-        if (items.length >= 20) break;
-      }
+        if (!next) return null;
+        const item = E.episodeItem(seriesRec, detail, next, (rec.epIndex ?? 0) + 1, ctx);
+        delete item._ep;
+        return item;
+      }))).filter(Boolean);
       return send(res, 200, { Items: items, TotalRecordCount: items.length });
     }
 
@@ -1045,18 +1088,42 @@ function createApp(opts = {}) {
     return item;
   }
 
-  // 启动预热首页：库封面+前几个库列表海报先生成落盘，用户打开首页直接命中
-  async function warmHomepage() {
+  // 全量预热：17 库列表（多页）+库封面+前排海报+每库前 2 部详情。
+  // 启动时跑、之后定时跑（server.js），配合 SWR 让用户永远命中热缓存，
+  // 冷平台调用只发生在后台。并发限 4 库，不和用户请求抢平台接口。
+  const warmState = { running: false, lastAt: null, lastMs: null, libsDone: 0, libsTotal: 0, reason: null };
+  async function warmHomepage(reason = 'manual') {
+    if (warmState.running) return warmState;
     const libs = enabledLibraries();
+    if (!libs.length) return warmState;
+    warmState.running = true; warmState.reason = reason;
+    warmState.libsDone = 0; warmState.libsTotal = libs.length;
+    const t0 = Date.now();
     prewarmLibCovers(libs);
-    for (const lib of libs.slice(0, 4)) {
-      try {
-        const { items } = await listItems(lib, 0, 24);
-        prewarmPosters(items.map(it => E.posterOf(it)));
-      } catch {}
+    let idx = 0;
+    const worker = async () => {
+      while (idx < libs.length) {
+        const lib = libs[idx++];
+        try {
+          const { items } = await listItems(lib, 0, 50);
+          prewarmPosters(items.map(it => E.posterOf(it)));
+          for (const it of items.slice(0, 2)) {
+            const rec = registerSeries(lib, it);
+            const hit = cache.peek('detail:' + rec.id);
+            if (!hit || !hit.fresh) await loadDetail(rec).catch(() => {});
+          }
+        } catch {}
+        warmState.libsDone++;
+      }
+    };
+    try { await Promise.all(Array.from({ length: Math.min(4, libs.length) }, worker)); }
+    finally {
+      warmState.running = false;
+      warmState.lastAt = Date.now(); warmState.lastMs = Date.now() - t0;
     }
+    return warmState;
   }
-  return { server, store, runtime, updater, cache, imageStore, warmHomepage, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
+  return { server, store, runtime, updater, cache, imageStore, warmHomepage, warmState, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
 }
 
 module.exports = { createApp, VERSION, DEFAULT_BUNDLE_CONFIG };
