@@ -525,7 +525,7 @@ function createApp(opts = {}) {
           return res.end();
         }
         // 面板缩略图限海报大小，整图轻量，列表打开快；Emby 端仍用高清版
-        const svg = await libBookshelfSvg(lib, { maxPosterBytes: 100 * 1024 });
+        const svg = await libBookshelfSvg(lib, { maxPosterBytes: 250 * 1024 });
         res.writeHead(200, {
           'content-type': 'image/svg+xml; charset=utf-8',
           'content-length': Buffer.byteLength(svg),
