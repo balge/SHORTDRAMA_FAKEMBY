@@ -10,7 +10,8 @@ const path = require('path');
 const { openStore } = require('./store');
 const E = require('./emby');
 const { panelHtml } = require('./panel');
-const { placeholderPng, placeholderTag, shelfPng, bookshelfTag, sniffImageType } = require('./cover');
+const { placeholderPng, placeholderTag, shelfPng, bookshelfTag, sniffImageType, normalizePoster } = require('./cover');
+const zlib = require('zlib');
 const { BundleUpdater } = require('./bundle-updater');
 const { sortStreams } = require('./quality');
 const { DataCache } = require('./cache');
@@ -53,6 +54,8 @@ function createApp(opts = {}) {
   const streamSources = new Map(); // sourceId -> {url, headers, at}
   const libCoverCache = new Map(); // libId -> {at, urls, pngs:Map<width,Buffer>}（书架封面 PNG 缓存，海报 URL 另落盘）
   const libCoverInflight = new Map();
+  const registeredSeries = new Map(); // seriesId -> 指纹，已注册未变化不重复写库
+  const registeredDetails = new Map(); // seriesId -> 分集指纹，详情未变化不重复注册 500 集
   // 数据缓存（落盘 SQLite）：列表 15 分钟、榜单 30 分钟、详情 1 小时、搜索 5 分钟；
   // 过期先返旧数据后台刷新；播放解析不缓存（签名过期）；封面 6 小时。
   const cache = new DataCache(store);
@@ -220,11 +223,16 @@ function createApp(opts = {}) {
   function registerSeries(lib, item) {
     const link = String(item.link || item.id);
     const id = E.seriesId(lib.widgetId, link);
-    store.putItem({
-      id, kind: 'series', widgetId: lib.widgetId, platform: lib.platform, link,
-      title: item.title || item.name,
-      meta: { poster: E.posterOf(item), backdrop: E.backdropOf(item), item },
-    });
+    const poster = E.posterOf(item);
+    const fp = [item.title || item.name || '', poster].join('|');
+    if (registeredSeries.get(id) !== fp) {
+      registeredSeries.set(id, fp);
+      store.putItem({
+        id, kind: 'series', widgetId: lib.widgetId, platform: lib.platform, link,
+        title: item.title || item.name,
+        meta: { poster, backdrop: E.backdropOf(item), item },
+      });
+    }
     return { id, widgetId: lib.widgetId, platform: lib.platform, link, libraryId: lib.id };
   }
   async function loadDetail(rec) {
@@ -232,16 +240,24 @@ function createApp(opts = {}) {
       const detail = await runtime.invoke(rec.widgetId, 'loadDetail', rec.link, { timeoutMs: 60000 });
       return detail && typeof detail === 'object' ? detail : {};
     });
-    // 注册分集条目，进度/收藏/续播靠它
-    (d.episodeItems || []).forEach((ep, i) => {
-      const item = E.episodeItem(rec, d, ep, i, ctxFor(null));
-      store.putItem({
-        id: item._ep.id, kind: 'episode', widgetId: rec.widgetId, platform: rec.platform,
-        link: rec.link, parentId: rec.id, epIndex: i, epNumber: item._ep.epNumber,
-        epLink: item._ep.epLink, title: item.Name,
-        meta: { poster: E.posterOf(ep) || E.posterOf(d), seriesTitle: d.title },
-      });
-    });
+    // 注册分集条目，进度/收藏/续播靠它。指纹未变跳过：此前每次详情请求都把
+    // 全部集数逐条写库（500 集=500 次 fsync），热缓存详情仍要数秒，这是主因。
+    const eps = d.episodeItems || [];
+    const fp = eps.length + ':' + crypto.createHash('sha1')
+      .update(eps.map(ep => String(ep.link || ep.id || '')).join('|')).digest('hex');
+    if (registeredDetails.get(rec.id) !== fp) {
+      registeredDetails.set(rec.id, fp);
+      const ctx0 = ctxFor(null);
+      store.putItems(eps.map((ep, i) => {
+        const item = E.episodeItem(rec, d, ep, i, ctx0);
+        return {
+          id: item._ep.id, kind: 'episode', widgetId: rec.widgetId, platform: rec.platform,
+          link: rec.link, parentId: rec.id, epIndex: i, epNumber: item._ep.epNumber,
+          epLink: item._ep.epLink, title: item.Name,
+          meta: { poster: E.posterOf(ep) || E.posterOf(d), seriesTitle: d.title },
+        };
+      }));
+    }
     return d;
   }
   async function loadStreams(rec, epRec) {
@@ -319,15 +335,26 @@ function createApp(opts = {}) {
       if (validHost(fwdHost)) host = fwdHost;
     }
     if (!validHost(host)) host = '127.0.0.1';
-    return { serverId, serverUrl: proto + '://' + host, proto, store, userId };
+    const userDataMap = userId
+      ? new Map(store.listUserData(userId).map(r => [r.itemId, r.data])) : null;
+    return { serverId, serverUrl: proto + '://' + host, proto, store, userId, userDataMap };
   }
 
   // ---------- HTTP 基础 ----------
   const loginFailures = new Map();
   function send(res, code, body, headers = {}) {
     if (body === null || body === undefined) { res.writeHead(code, headers); return res.end(); }
-    const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
-    res.writeHead(code, { 'content-type': Buffer.isBuffer(body) ? 'application/octet-stream' : 'application/json; charset=utf-8', ...headers });
+    let data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+    const outHeaders = { 'content-type': Buffer.isBuffer(body) ? 'application/octet-stream' : 'application/json; charset=utf-8', ...headers };
+    // 大 JSON（选集列表可达数百 KB）gzip 后经 frp 传输快一个数量级
+    const accept = String((res.req && res.req.headers['accept-encoding']) || '');
+    if (typeof data === 'string' && data.length > 8192 && /\bgzip\b/.test(accept) &&
+        /json|html|text/.test(outHeaders['content-type'])) {
+      data = zlib.gzipSync(data);
+      outHeaders['content-encoding'] = 'gzip';
+      outHeaders.vary = 'accept-encoding';
+    }
+    res.writeHead(code, outHeaders);
     res.end(data);
   }
   function readBody(req) {
@@ -411,12 +438,43 @@ function createApp(opts = {}) {
       return { buf, ct };
     } catch { return null; }
   }
-  // 成功返回 true；失败返回 false 且不写响应，调用方回退生成图（不返回破图）
-  async function proxyImage(res, url) {
+  // 海报内存缓存+缩略图：此前每张海报都回源抓原图（可达 1MB、HEIC 还要客户端解），
+  // 详情页海报/背景重复抓。按 URL+宽度缓存，超宽缩到客户端要的尺寸转 JPEG。
+  const imageCache = new Map(); // key -> {buf, ct, at}
+  let imageCacheBytes = 0;
+  async function proxyImage(res, url, { width = 800 } = {}) {
+    const key = url + '|' + width;
+    const hit = imageCache.get(key);
+    if (hit && Date.now() - hit.at < 6 * 3600000) {
+      imageCache.delete(key); imageCache.set(key, hit); // LRU 刷新
+      res.writeHead(200, { 'content-type': hit.ct, 'content-length': hit.buf.length, 'cache-control': 'public, max-age=86400' });
+      res.end(hit.buf);
+      return true;
+    }
     const img = await fetchImage(url);
     if (!img) return false;
-    res.writeHead(200, { 'content-type': img.ct, 'content-length': img.buf.length, 'cache-control': 'public, max-age=86400' });
-    res.end(img.buf);
+    let { buf, ct } = img;
+    try {
+      const normalized = await normalizePoster(buf); // HEIC -> JPEG，客户端不用自己解
+      const sharp = require('sharp');
+      const meta = await sharp(normalized).metadata();
+      if (meta.width && (meta.width > width || ct === 'image/heic')) {
+        buf = await sharp(normalized)
+          .resize({ width: Math.min(width, meta.width), withoutEnlargement: true })
+          .jpeg({ quality: 82 }).toBuffer();
+        ct = 'image/jpeg';
+      } else if (normalized !== buf) { buf = normalized; ct = 'image/jpeg'; }
+    } catch { /* 转码失败发原图，不拖垮封面 */ }
+    imageCache.set(key, { buf, ct, at: Date.now() });
+    imageCacheBytes += buf.length;
+    while (imageCache.size > 160 || imageCacheBytes > 64 * 1024 * 1024) {
+      const oldest = imageCache.keys().next().value;
+      if (oldest === undefined) break;
+      imageCacheBytes -= imageCache.get(oldest).buf.length;
+      imageCache.delete(oldest);
+    }
+    res.writeHead(200, { 'content-type': ct, 'content-length': buf.length, 'cache-control': 'public, max-age=86400' });
+    res.end(buf);
     return true;
   }
   // 书架库封面 PNG：海报抓取后 sharp 合成立架（HEIC 本地转码），整图落盘缓存 6 小时。
@@ -741,10 +799,19 @@ function createApp(opts = {}) {
           }
         }
         const { total, items } = await listItems(lib, start, limit, extra);
-        return send(res, 200, {
-          Items: items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx)),
-          TotalRecordCount: total,
-        });
+        const mapped = items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx));
+        // 后台预取前几部详情（冷详情是模块实调，最慢；用户点开前先热缓存）
+        if (start === 0 && !Object.keys(extra).length) {
+          const top = items.slice(0, 3).map(it => registerSeries(lib, it));
+          setImmediate(async () => {
+            for (const rec of top) {
+              const hit = cache.peek('detail:' + rec.id);
+              if (hit && hit.fresh) continue;
+              await loadDetail(rec).catch(() => {});
+            }
+          });
+        }
+        return send(res, 200, { Items: mapped, TotalRecordCount: total });
       }
       if (sub === 'Latest' || !parentId) {
         // 首页 Latest：取前几个启用库的第一页合并
@@ -807,15 +874,17 @@ function createApp(opts = {}) {
       if (!rec) return send(res, 404, { error: 'not found' });
       const detail = await loadDetail(rec);
       const seasonFilter = q.get('SeasonId') || q.get('Season');
-      let items = (detail.episodeItems || []).map((ep, i) => E.episodeItem(rec, detail, ep, i, ctx));
-      if (seasonFilter) {
-        const sNum = Number(String(seasonFilter).split('-s').pop()) || Number(seasonFilter);
-        if (sNum) items = items.filter(it => it.ParentIndexNumber === sNum);
-      }
+      const sNum = seasonFilter
+        ? (Number(String(seasonFilter).split('-s').pop()) || Number(seasonFilter)) : 0;
+      // 先按季过滤+分页再映射，只构造当页条目（此前全量映射再切片）
+      const indexed = (detail.episodeItems || []).map((ep, i) => ({ ep, i }))
+        .filter(({ ep }) => !sNum ||
+          (Number(ep.season || ep.seasonNumber || detail.season || 1) || 1) === sNum);
       const start = Math.max(0, Number(q.get('StartIndex') || 0));
-      const limit = Math.min(500, Math.max(1, Number(q.get('Limit') || 500)));
-      const page = items.slice(start, start + limit).map(({ _ep, ...rest }) => rest);
-      return send(res, 200, { Items: page, TotalRecordCount: items.length });
+      const limit = Math.min(1000, Math.max(1, Number(q.get('Limit') || 500)));
+      const page = indexed.slice(start, start + limit)
+        .map(({ ep, i }) => { const { _ep, ...rest } = E.episodeItem(rec, detail, ep, i, ctx); return rest; });
+      return send(res, 200, { Items: page, TotalRecordCount: indexed.length });
     }
     if ((m = /^\/(?:Users\/[^/]+\/)?Items\/([^/]+)$/.exec(p))) {
       const lib = libraryById(m[1]);
@@ -846,7 +915,10 @@ function createApp(opts = {}) {
       if (!rec) return send(res, 404, null);
       const meta = rec.meta || {};
       const url = m[2] === 'Backdrop' ? (meta.backdrop || meta.poster) : (meta.poster || meta.backdrop);
-      if (url && await proxyImage(res, url)) return;
+      const wantW = Number(q.get('maxWidth') || q.get('width') || 0) ||
+        (m[2] === 'Backdrop' ? 1280 : 800);
+      const width = Math.min(1600, Math.max(100, wantW));
+      if (url && await proxyImage(res, url, { width })) return;
       return sendPlaceholder(res, rec.title || meta.seriesTitle || '短剧', rec.platform || '');
     }
 

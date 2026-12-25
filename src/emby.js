@@ -54,8 +54,9 @@ function runtimeTicksOf(item) {
   return m ? Number(m[1]) * 60 * TICKS : undefined;
 }
 
-function userDataOf(store, userId, itemId) {
-  const d = (store && userId && store.getUserData(userId, itemId)) || {};
+function userDataOf(store, userId, itemId, map) {
+  // map 为整请求预加载的 userdata 表，避免选集列表逐集查库（500 集=500 次查询）
+  const d = (map ? map.get(itemId) : (store && userId && store.getUserData(userId, itemId))) || {};
   const pos = Number(d.PlaybackPositionTicks || 0);
   const runtime = Number(d.RunTimeTicks || 0);
   return {
@@ -98,7 +99,7 @@ function seriesItem(item, rec, ctx) {
     IsFolder: !isMovie,
     ParentId: rec.libraryId || undefined,
     Status: 'Continuing',
-    UserData: userDataOf(ctx.store, ctx.userId, rec.id),
+    UserData: userDataOf(ctx.store, ctx.userId, rec.id, ctx.userDataMap),
   };
   if (Array.isArray(item.episodeItems) && item.episodeItems.length) {
     out.ChildCount = item.episodeItems.length;
@@ -121,7 +122,7 @@ function seasonItem(seriesRec, detail, ctx, season = 1) {
     ChildCount: count, RecursiveItemCount: count,
     ImageTags: fields.ImageTags, BackdropImageTags: fields.BackdropImageTags,
     Overview: fields.Overview,
-    UserData: userDataOf(ctx.store, ctx.userId, seasonId(seriesRec.id, season)),
+    UserData: userDataOf(ctx.store, ctx.userId, seasonId(seriesRec.id, season), ctx.userDataMap),
   };
 }
 
@@ -132,19 +133,25 @@ function episodeItem(seriesRec, detail, ep, index, ctx) {
   const paid = !!(ep.paid || ep.locked || ep.isPaid || ep.vip);
   const title = clean(ep.title) && !/^第\s*\d+\s*集$/.test(clean(ep.title))
     ? clean(ep.title) : '第 ' + epNumber + ' 集';
-  const fields = baseFields({ ...detail, ...ep, title }, ctx);
+  // 不要 spread detail：里面带 episodeItems 全数组，500 集逐集拷贝是 O(n^2)。
+  // 选集字段精简：不带 Genres/Backdrop/评分等剧级字段，列表体积减半以上。
+  const epPoster = posterOf(ep) || posterOf(detail || {});
+  const primaryTag = epPoster ? sha(epPoster, 12)
+    : placeholderTag(clean(detail && detail.title) || title);
   return {
-    ...fields,
     Name: paid ? title + '（付费）' : title,
+    ServerId: ctx.serverId,
     Id: id,
     Type: 'Episode', MediaType: 'Video', IsFolder: false,
     IndexNumber: epNumber, ParentIndexNumber: season,
     ParentId: seasonId(seriesRec.id, season),
     SeasonId: seasonId(seriesRec.id, season), SeasonName: '第 ' + season + ' 季',
     SeriesId: seriesRec.id, SeriesName: clean(detail && detail.title),
-    SeriesPrimaryImageTag: fields.ImageTags.Primary,
+    ImageTags: { Primary: primaryTag },
+    SeriesPrimaryImageTag: primaryTag,
+    RunTimeTicks: runtimeTicksOf(ep),
     Overview: [clean(ep.description), paid ? '付费/锁定剧集' : ''].filter(Boolean).join('\n') || undefined,
-    UserData: userDataOf(ctx.store, ctx.userId, id),
+    UserData: userDataOf(ctx.store, ctx.userId, id, ctx.userDataMap),
     _ep: { id, epNumber, season, epLink: ep.link || ep.id || seriesRec.link, index, paid },
   };
 }

@@ -8,6 +8,10 @@ function openStore(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(path.join(dataDir, 'shortdrama-fakemby.db'));
+  // WAL + NORMAL：默认 journal=delete/synchronous=FULL 时每次写都 fsync，
+  // NAS 机械盘上单次写 ~15ms，详情页批量注册分集会慢到数秒。WAL 下写合并刷盘，
+  // 断电最多丢最近一笔未刷事务（进度/缓存类数据可接受），换数量级写入性能。
+  try { db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;'); } catch {}
   db.exec(`
     CREATE TABLE IF NOT EXISTS users(
       id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
@@ -84,8 +88,11 @@ function openStore(dataDir) {
       const hash = crypto.createHash('sha256').update(String(token)).digest('hex');
       const r = db.prepare('SELECT * FROM sessions WHERE token_hash=?').get(hash);
       if (!r || r.expires_at < Date.now()) return null;
-      db.prepare('UPDATE sessions SET last_seen=?, expires_at=? WHERE token_hash=?')
-        .run(Date.now(), Date.now() + 180 * 86400000, hash);
+      // last_seen 节流更新：每请求写库是详情慢的帮凶之一，1 小时刷一次足够
+      if (Date.now() - r.last_seen > 3600000) {
+        db.prepare('UPDATE sessions SET last_seen=?, expires_at=? WHERE token_hash=?')
+          .run(Date.now(), Date.now() + 180 * 86400000, hash);
+      }
       return this.getUser(r.user_id);
     },
     revokeUserSessions(userId) {
@@ -121,6 +128,27 @@ function openStore(dataDir) {
           rec.title || null, JSON.stringify(rec.meta || {}), Date.now());
       return rec.id;
     },
+    // 批量注册条目：单事务写入（详情页 500 集逐条 autocommit 是秒级慢的主因）
+    putItems(records) {
+      if (!records || !records.length) return 0;
+      const stmt = db.prepare(`INSERT INTO items(id,kind,widget_id,platform,link,parent_id,ep_index,ep_number,ep_link,title,meta_json,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, widget_id=excluded.widget_id,
+          platform=excluded.platform, link=excluded.link, parent_id=excluded.parent_id,
+          ep_index=excluded.ep_index, ep_number=excluded.ep_number, ep_link=excluded.ep_link,
+          title=excluded.title, meta_json=excluded.meta_json, updated_at=excluded.updated_at`);
+      const now = Date.now();
+      db.exec('BEGIN');
+      try {
+        for (const rec of records) {
+          stmt.run(rec.id, rec.kind, rec.widgetId || null, rec.platform || null, rec.link || null,
+            rec.parentId || null, rec.epIndex ?? null, rec.epNumber ?? null, rec.epLink || null,
+            rec.title || null, JSON.stringify(rec.meta || {}), now);
+        }
+        db.exec('COMMIT');
+      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+      return records.length;
+    },
     getItem(id) {
       const r = db.prepare('SELECT * FROM items WHERE id=?').get(String(id || ''));
       if (!r) return null;
@@ -144,7 +172,10 @@ function openStore(dataDir) {
     cacheGet(key) {
       const r = db.prepare('SELECT * FROM data_cache WHERE key=?').get(String(key));
       if (!r) return null;
-      db.prepare('UPDATE data_cache SET last_access=? WHERE key=?').run(Date.now(), String(key));
+      // last_access 节流：淘汰精度到分钟足够，避免每命中一次写一次库
+      if (Date.now() - r.last_access > 60000) {
+        db.prepare('UPDATE data_cache SET last_access=? WHERE key=?').run(Date.now(), String(key));
+      }
       try {
         return { value: JSON.parse(r.value), kind: r.kind, updatedAt: r.updated_at, expiresAt: r.expires_at };
       } catch { return null; }
