@@ -386,7 +386,7 @@ function createApp(opts = {}) {
     }
     const arr = Array.isArray(result) ? result : (result && result.url ? [result] : []);
     // 按真实清晰度降序（解析 m3u8 实际宽高并纠正线路名标注），最高档排第一供客户端默认选中
-    return sortStreams(arr.filter(s => s && s.url).map(s => {
+    const streams = sortStreams(arr.filter(s => s && s.url).map(s => {
       const url = String(s.url);
       const dataMatch = /^(?:async:)?data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
       if (dataMatch) {
@@ -403,6 +403,11 @@ function createApp(opts = {}) {
       return { name: s.name || '线路', url,
         headers: { ...(s.customHeaders || {}), ...(s.headers || {}) } };
     }));
+    if (streams[0]) {
+      containerByWidget.set(rec.widgetId,
+        streams[0].container || (/\.m3u8(\?|$)/i.test(streams[0].url) ? 'm3u8' : 'mp4'));
+    }
+    return streams;
   }
   // 解密媒体缓存：整集明文 MP4 落盘（单集约 10MB），Range 播放/拖动靠它；
   // 上限 1GB LRU、24 小时过期，写时清理。
@@ -422,6 +427,31 @@ function createApp(opts = {}) {
       }
     } catch {}
   }
+  // 并行 Range 下载整集（CDN 单连接慢时 4 路并发明显快）；不支持 Range 回退单拉
+  async function downloadParallel(url, headers) {
+    const probe = await fetch(url, { headers: { ...headers, range: 'bytes=0-0' },
+      signal: AbortSignal.timeout(30000) });
+    const cr = probe.headers.get('content-range') || '';
+    const total = Number((/\/(\d+)$/.exec(cr) || [])[1] || 0);
+    if (probe.status !== 206 || !total || total < 4 * 1024 * 1024) {
+      const r = await fetch(url, { headers, signal: AbortSignal.timeout(120000) });
+      if (!r.ok) throw new Error('upstream ' + r.status);
+      return Buffer.from(await r.arrayBuffer());
+    }
+    await probe.arrayBuffer().catch(() => {});
+    const buf = Buffer.alloc(total);
+    const parts = 4;
+    const chunk = Math.ceil(total / parts);
+    await Promise.all(Array.from({ length: parts }, async (_, i) => {
+      const start = i * chunk, end = Math.min(total - 1, start + chunk - 1);
+      if (start > end) return;
+      const r = await fetch(url, { headers: { ...headers, range: `bytes=${start}-${end}` },
+        signal: AbortSignal.timeout(120000) });
+      if (r.status !== 206) throw new Error('upstream range ' + r.status);
+      Buffer.from(await r.arrayBuffer()).copy(buf, start);
+    }));
+    return buf;
+  }
   async function decryptedMediaFile(itemId, source, rec, epRec) {
     const file = path.join(mediaCacheDir,
       crypto.createHash('sha1').update(itemId).digest('hex') + '.mp4');
@@ -435,11 +465,7 @@ function createApp(opts = {}) {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const cenc = source.cenc;
-          const r = await fetch(cenc.mediaUrl, {
-            headers: source.headers || {}, signal: AbortSignal.timeout(120000),
-          });
-          if (!r.ok) throw new Error('upstream ' + r.status);
-          const buf = Buffer.from(await r.arrayBuffer());
+          const buf = await downloadParallel(cenc.mediaUrl, source.headers || {});
           decryptCencMp4(buf, cenc.key);
           fs.mkdirSync(mediaCacheDir, { recursive: true });
           const tmp = file + '.tmp-' + process.pid;
@@ -463,6 +489,32 @@ function createApp(opts = {}) {
     mediaInflight.set(file, job);
     try { return await job; } finally { mediaInflight.delete(file); }
   }
+  // 起播预取：冷 loadResource 实测 5–30s+（2026-12-26 SenPlayer PlaybackInfo
+  // 30s 超时被客户端放弃）。详情/选集打开时后台预解析+预下载解密，用户点播放
+  // 时命中缓存秒开。并发限 2，不和用户请求抢平台接口；同集去重。
+  const prefetching = new Set();
+  let prefetchActive = 0;
+  const prefetchQueue = [];
+  function prefetchPlayable(seriesRec, epRec, itemId) {
+    if (!seriesRec || !epRec || !itemId || prefetching.has(itemId)) return;
+    prefetching.add(itemId);
+    const run = async () => {
+      prefetchActive++;
+      try {
+        const streams = await loadStreams(seriesRec, epRec);
+        const cencStream = streams.find(s => s.cenc);
+        if (cencStream) await decryptedMediaFile(itemId, cencStream, seriesRec, epRec);
+      } catch {} finally {
+        prefetchActive--;
+        prefetching.delete(itemId);
+        const next = prefetchQueue.shift();
+        if (next) next();
+      }
+    };
+    if (prefetchActive < 2) run(); else prefetchQueue.push(run);
+  }
+  // 各平台容器形态记忆：PlaybackInfo 冷解析超时先返回合成源时用对容器
+  const containerByWidget = new Map();
   function serveFileRange(req, res, file, contentType) {
     const size = fs.statSync(file).size;
     const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
@@ -1118,6 +1170,14 @@ function createApp(opts = {}) {
       const limit = Math.min(1000, Math.max(1, Number(q.get('Limit') || 500)));
       const page = indexed.slice(start, start + limit)
         .map(({ ep, i }) => { const { _ep, ...rest } = E.episodeItem(rec, detail, ep, i, ctx); return rest; });
+      // 选集打开即后台预解析当页首集（最可能点的），点播放时秒开
+      const firstEp = indexed[start];
+      if (firstEp) {
+        const item = E.episodeItem(rec, detail, firstEp.ep, firstEp.i, ctx);
+        prefetchPlayable(rec,
+          { id: item._ep.id, epLink: item._ep.epLink, epNumber: item._ep.epNumber },
+          item._ep.id);
+      }
       return send(res, 200, { Items: page, TotalRecordCount: indexed.length });
     }
     if ((m = /^\/(?:Users\/[^/]+\/)?Items\/([^/]+)$/.exec(p))) {
@@ -1159,7 +1219,25 @@ function createApp(opts = {}) {
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, { error: 'not found' });
       const { seriesRec, epRec } = await resolvePlayable(rec);
-      const streams = await loadStreams(seriesRec, epRec);
+      // 冷解析可达 30s+，客户端 PlaybackInfo 超时放弃（499）。最多等 2.5s，
+      // 没解析完先返回合成源（stream 端点等同一解析任务），后台继续预下载解密。
+      const streams = await Promise.race([
+        loadStreams(seriesRec, epRec),
+        new Promise(r => setTimeout(() => r(null), 2500)),
+      ]).catch(() => null);
+      if (!streams || !streams.length) {
+        prefetchPlayable(seriesRec, epRec, m[1]);
+        const container = containerByWidget.get(seriesRec.widgetId) || 'mp4';
+        const ms = E.mediaSource(m[1],
+          { name: '在线播放', url: 'x.' + container, container }, 0, ctx);
+        return send(res, 200, {
+          MediaSources: [ms],
+          PlaySessionId: crypto.randomUUID().replace(/-/g, ''),
+        });
+      }
+      // 解析已完成：立即后台预下载解密，stream 首字节不用再等整集
+      const cencStream = streams.find(s => s.cenc);
+      if (cencStream) decryptedMediaFile(m[1], cencStream, seriesRec, epRec).catch(() => {});
       const sources = streams.map((s, i) => {
         const ms = E.mediaSource(m[1], s, i, ctx);
         streamSources.set(ms.Id, { url: s.url, headers: s.headers, dataBody: s.dataBody, dataContentType: s.dataContentType, cenc: s.cenc, at: Date.now() });
@@ -1287,6 +1365,8 @@ function createApp(opts = {}) {
       const detail = seriesRec ? await loadDetail(seriesRec).catch(() => ({})) : {};
       const ep = (detail.episodeItems || [])[rec.epIndex ?? 0] || { link: rec.epLink, episode: rec.epNumber, title: rec.title };
       const item = E.episodeItem(seriesRec || rec, detail, ep, rec.epIndex ?? 0, ctx);
+      // 集详情打开即预取播放解析+解密（SenPlayer 点集先拉详情再 PlaybackInfo）
+      if (seriesRec) prefetchPlayable(seriesRec, rec, rec.id);
       delete item._ep;
       item.MediaSources = [E.mediaSource(rec.id, { name: '在线播放', url: 'x.mp4' }, 0, ctx)];
       item.Path = item.MediaSources[0].Path;

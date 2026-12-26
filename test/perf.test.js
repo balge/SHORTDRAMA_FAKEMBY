@@ -120,6 +120,20 @@ test('全量预热跑完并记录状态', async () => {
   assert.ok(st.lastAt > 0);
 });
 
+test('冷解析慢时 PlaybackInfo 快速返回合成源，stream 等同一任务', async () => {
+  const eps = await req('/Shows/' + seriesId + '/Episodes?StartIndex=2&Limit=1');
+  const ep = eps.body.Items[0];
+  assert.equal(ep.IndexNumber, 3);
+  const t0 = Date.now();
+  const info = await req('/Items/' + ep.Id + '/PlaybackInfo', { method: 'POST', body: '{}' });
+  const ms = Date.now() - t0;
+  assert.equal(info.status, 200);
+  assert.ok(ms < 3500, 'PlaybackInfo 不应等冷解析完成，实际 ' + ms + 'ms');
+  assert.ok(info.body.MediaSources[0].DirectStreamUrl.includes('/stream'));
+  const r = await fetch(info.body.MediaSources[0].DirectStreamUrl, { redirect: 'manual' });
+  assert.equal(r.status, 302, 'stream 应等解析完成并跳转真实地址');
+});
+
 test('keep-alive 长连接开启', () => {
   assert.ok(app.server.keepAliveTimeout >= 60000);
 });

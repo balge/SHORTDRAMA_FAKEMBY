@@ -51,6 +51,7 @@ async function loadDetail(link) {
 }
 async function loadResource(params = {}) {
   const ep = params.episode || params.episodeNumber || 1;
+  if (Number(ep) === 3) await new Promise(r => setTimeout(r, 4000)); // 模拟红果冷解析慢
   if (Number(ep) === 2) {
     // 红果形态：内嵌 m3u8，分片与 init 都是 data: URI
     const seg = Buffer.from('fake-fmp4-segment-bytes').toString('base64');
