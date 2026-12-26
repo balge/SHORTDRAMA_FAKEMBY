@@ -708,7 +708,7 @@ function createApp(opts = {}) {
     };
     // 用户路径预取（详情/选集/Resume）优先于全量预热排队，且可超额并发，
     // 否则预热的 34 个任务排在前面，用户点的剧等不到预取完成。
-    if (prefetchActive < 2 || (priority && prefetchActive < 4)) run();
+    if (prefetchActive < 2 || (priority && prefetchActive < 3)) run();
     else if (priority) prefetchQueue.unshift(run);
     else prefetchQueue.push(run);
   }
@@ -1388,8 +1388,8 @@ function createApp(opts = {}) {
       const limit = Math.min(1000, Math.max(1, Number(q.get('Limit') || 500)));
       const page = indexed.slice(start, start + limit)
         .map(({ ep, i }) => { const { _ep, ...rest } = E.episodeItem(rec, detail, ep, i, ctx); return rest; });
-      // 选集打开即后台预解析当页前 3 集（最可能点的），点播放时秒开
-      for (const entry of indexed.slice(start, start + 3)) {
+      // 选集打开即后台预解析当页前 2 集（最可能点的），点播放时秒开
+      for (const entry of indexed.slice(start, start + 2)) {
         const item = E.episodeItem(rec, detail, entry.ep, entry.i, ctx);
         prefetchPlayable(rec,
           { id: item._ep.id, epLink: item._ep.epLink, epNumber: item._ep.epNumber },
@@ -1617,8 +1617,8 @@ function createApp(opts = {}) {
     const metaItem = (rec.meta && rec.meta.item) || { title: rec.title, posterPath: rec.meta && rec.meta.poster };
     if (!withDetail) return E.seriesItem(metaItem, rec, ctx);
     const detail = await loadDetail(rec).catch(() => metaItem);
-    // 剧详情打开即预解析前 3 集（用户看简介/选集的几秒足够冷解析完成大半）
-    for (const [i, ep] of (detail.episodeItems || []).slice(0, 3).entries()) {
+    // 剧详情打开即预解析前 2 集（用户看简介/选集的几秒足够冷解析完成大半）
+    for (const [i, ep] of (detail.episodeItems || []).slice(0, 2).entries()) {
       const epItem = E.episodeItem(rec, detail, ep, i, ctx);
       prefetchPlayable(rec,
         { id: epItem._ep.id, epLink: epItem._ep.epLink, epNumber: epItem._ep.epNumber },
