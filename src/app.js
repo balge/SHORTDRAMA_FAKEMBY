@@ -56,6 +56,11 @@ function createApp(opts = {}) {
   const streamSources = new Map(); // sourceId -> {url, headers, at}
   const segmentStore = new Map(); // segKey -> {body|url, headers, contentType, at}
   let activeStreams = 0; // 正在下发的 stream 数，下一集预加载据此限速让路
+  // 预加载限速：当前集播放码率约 0.25MB/s，800KB/s 上限让 13.5MB 的
+  // 下一集下了 32.7s（2026-12-26 真机），用户切集时还没下完等于没预加载。
+  // 提到 8MB/s 一集约 2s 下完，仍远低于家庭宽带、不抢播放。
+  const PRELOAD_CAP_ACTIVE = 8 * 1024 * 1024;
+  const PRELOAD_CAP_IDLE = 16 * 1024 * 1024;
   const SEGMENT_TTL = 30 * 60000;
   function pruneSegments() {
     const now = Date.now();
@@ -474,7 +479,12 @@ function createApp(opts = {}) {
   function startMediaJob(itemId, source, rec, epRec, opts = {}) {
     const file = mediaFileOf(itemId);
     const existing = mediaJobs.get(file);
-    if (existing) return existing;
+    if (existing) {
+      // 前台请求接上后台预加载任务：转前台不限速，否则用户切到这一集
+      // 还按后台限速下载，缓冲跟不上（预加载没效果的主因之一）。
+      if (!opts.background) existing.background = false;
+      return existing;
+    }
     const job = {
       file, tmp: file + '.tmp-' + process.pid, total: 0, flushed: 0,
       done: false, error: null, waiters: [], background: !!opts.background,
@@ -535,11 +545,11 @@ function createApp(opts = {}) {
     let paceBytes = 0;
     try {
       for await (const chunk of r.body) {
-        // 后台预加载限速让路：当前集在播时压到约 800KB/s，空闲约 3MB/s，
-        // 一集 13–27MB 仍能在当前集播完前下完，不抢播放带宽。
+        // 后台预加载限速让路：当前集在播时 8MB/s，空闲 16MB/s，
+        // 一集 13–27MB 几秒下完，不抢播放带宽（播放只需约 0.25MB/s）。
         if (job.background) {
           paceBytes += chunk.length;
-          const cap = activeStreams > 0 ? 800 * 1024 : 3 * 1024 * 1024;
+          const cap = activeStreams > 0 ? PRELOAD_CAP_ACTIVE : PRELOAD_CAP_IDLE;
           const wait = paceBytes / cap * 1000 - (Date.now() - paceStart);
           if (wait > 0) await new Promise(r2 => setTimeout(r2, Math.min(wait, 2000)));
         }
@@ -586,6 +596,12 @@ function createApp(opts = {}) {
     const cached = cachedMediaFile(itemId);
     if (cached) return cached;
     return startMediaJob(itemId, source, rec, epRec, opts).promise;
+  }
+  // 用户切到正在后台预加载的集：任务转前台，解除限速全速下载。
+  function promoteMediaJob(itemId) {
+    const job = mediaJobs.get(mediaFileOf(itemId));
+    if (job && !job.done) job.background = false;
+    return !!job;
   }
   // 跟随流式解密下发：等请求起点字节刷盘后开始发，后续边刷边发。
   async function serveMediaJob(req, res, job) {
@@ -1595,6 +1611,7 @@ function createApp(opts = {}) {
     if ((m = /^\/(?:Users\/[^/]+\/)?Items\/([^/]+)\/PlaybackInfo$/.exec(p))) {
       if (method === 'POST') await readBody(req);
       notePreloadHit(m[1]);
+      promoteMediaJob(m[1]); // 本集若在后台预加载中，转前台全速
       preloadNextEpisode(m[1]); // 兜底触发：不发 Sessions/Playing 的客户端也预加载下一集
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, { error: 'not found' });
@@ -1634,6 +1651,7 @@ function createApp(opts = {}) {
     }
     if ((m = /^\/Videos\/([^/]+)\/(stream|master\.m3u8|original\.m3u8)$/.exec(p))) {
       notePreloadHit(m[1]);
+      promoteMediaJob(m[1]);
       preloadNextEpisode(m[1]);
       activeStreams++;
       res.on('close', () => { activeStreams = Math.max(0, activeStreams - 1); });
@@ -1877,7 +1895,7 @@ function createApp(opts = {}) {
     }
     return warmState;
   }
-  return { server, store, runtime, updater, cache, imageStore, warmHomepage, warmState, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated, preloadState, preloadNextEpisode };
+  return { server, store, runtime, updater, cache, imageStore, warmHomepage, warmState, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated, preloadState, preloadNextEpisode, mediaJobs, promoteMediaJob, mediaFileOf, preloadCaps: { active: PRELOAD_CAP_ACTIVE, idle: PRELOAD_CAP_IDLE } };
 }
 
 module.exports = { createApp, VERSION, DEFAULT_BUNDLE_CONFIG };

@@ -113,6 +113,20 @@ test('切到已预加载集计命中', async () => {
   assert.ok(app.preloadState.hits > hits, '命中计数应增加');
 });
 
+test('预加载限速足够快且切集转前台不限速', async () => {
+  // 800KB/s 让 13.5MB 下一集下了 32.7s（真机），切集时没下完等于没预加载
+  assert.ok(app.preloadCaps.active >= 8 * 1024 * 1024, '播放中预加载上限至少 8MB/s');
+  assert.ok(app.preloadCaps.idle >= app.preloadCaps.active);
+  const job = { background: true, done: false };
+  app.mediaJobs.set(app.mediaFileOf(epIds[2]), job);
+  try {
+    await api('/Items/' + epIds[2] + '/PlaybackInfo', { method: 'POST', body: {} });
+    assert.equal(job.background, false, 'PlaybackInfo 应把后台预加载任务转前台');
+  } finally {
+    app.mediaJobs.delete(app.mediaFileOf(epIds[2]));
+  }
+});
+
 test('面板开关关闭后不预加载且落盘', async () => {
   const login = await fetch(base.replace('/emby', '') + '/panel/api/login', {
     method: 'POST', headers: { 'content-type': 'application/json' },
