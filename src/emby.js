@@ -210,6 +210,7 @@ function mediaSource(itemId, stream, index, ctx) {
     IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false, RequiresLooping: false,
     SupportsProbing: true, VideoType: 'VideoFile',
     ...(stream.bitrate ? { Bitrate: stream.bitrate } : {}),
+    ...(stream.size ? { Size: stream.size } : {}),
     ...(stream.runtimeTicks ? { RunTimeTicks: stream.runtimeTicks } : {}),
     RequiredHttpHeaders: {},
     MediaStreams: [
