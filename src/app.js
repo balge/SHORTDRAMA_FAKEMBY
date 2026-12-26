@@ -934,7 +934,8 @@ function createApp(opts = {}) {
       if (validHost(fwdHost)) host = fwdHost;
     }
     if (!validHost(host)) host = '127.0.0.1';
-    const ctx = { serverId, serverUrl: proto + '://' + host, proto, store, userId, token };
+    const ctx = { serverId, serverUrl: proto + '://' + host, proto, store, userId, token,
+      containerFor: widgetId => containerByWidget.get(widgetId) };
     // userdata 整表懒加载：图片等不需要的请求不白查库
     let map = null;
     Object.defineProperty(ctx, 'userDataMap', {
@@ -1385,6 +1386,7 @@ function createApp(opts = {}) {
     // Items 列表 / 搜索 / Latest / Resume
     if ((m = /^\/Users\/([^/]+)\/Items(?:\/(Latest|Resume))?$/.exec(p)) || p === '/Items') {
       const sub = m && m[2];
+      const wantSources = /MediaSources/i.test(q.get('Fields') || '');
       const start = Math.max(0, Number(q.get('StartIndex') || 0));
       const limit = Math.min(200, Math.max(1, Number(q.get('Limit') || 50)));
       if (sub === 'Resume') {
@@ -1422,10 +1424,41 @@ function createApp(opts = {}) {
       if (searchTerm) {
         const results = await aggregateSearch(searchTerm);
         const items = results.slice(start, start + limit)
-          .map(({ item, rec }) => E.seriesItem(item, rec, ctx, { lite: true }));
+          .map(({ item, rec }) => E.seriesItem(item, rec, ctx, { lite: true, withSource: wantSources }));
         return send(res, 200, { Items: items, TotalRecordCount: results.length });
       }
       const parentId = q.get('ParentId');
+      // 文件夹式浏览：ParentId=剧 -> 季列表，ParentId=季 -> 选集。
+      // NextSee 等客户端按文件夹层级取集，此前这里只认媒体库 ParentId，
+      // 剧/季 ParentId 落到空列表，详情页判定「暂无可播放源」。
+      // 同理 Items?SeriesId=/SeasonId= 查询（IncludeItemTypes=Episode/Season）。
+      const seasonParent = parentId && /^(sd-[0-9a-f]+)-s(\d+)$/.exec(parentId);
+      const browseSeriesId = q.get('SeriesId') ||
+        (seasonParent ? seasonParent[1] : null) ||
+        (parentId && store.getItem(parentId) && store.getItem(parentId).kind === 'series'
+          ? parentId : null);
+      if (browseSeriesId && !libraryById(parentId || '')) {
+        const rec = store.getItem(browseSeriesId);
+        if (rec && rec.kind === 'series') {
+          const types = String(q.get('IncludeItemTypes') || '');
+          const seasonIdParam = q.get('SeasonId');
+          const sNum = seasonParent ? Number(seasonParent[2])
+            : seasonIdParam
+              ? (Number(String(seasonIdParam).split('-s').pop()) || Number(seasonIdParam) || 0)
+              : 0;
+          const wantEpisodes = !!seasonParent || !!seasonIdParam ||
+            /Episode/i.test(types) || (!!q.get('SeriesId') && !/Season/i.test(types));
+          if (wantEpisodes) {
+            const { items, total } = await episodesOf(rec, ctx, {
+              seasonNum: sNum, start,
+              limit: Math.min(1000, Math.max(1, Number(q.get('Limit') || 500))),
+            });
+            return send(res, 200, { Items: items, TotalRecordCount: total });
+          }
+          const items = await seasonsOf(rec, ctx);
+          return send(res, 200, { Items: items, TotalRecordCount: items.length });
+        }
+      }
       const lib = parentId ? libraryById(parentId) : null;
       if (lib) {
         const extra = {};
@@ -1437,7 +1470,7 @@ function createApp(opts = {}) {
           }
         }
         const { total, items } = await listItems(lib, start, limit, extra);
-        const mapped = items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx, { lite: true }));
+        const mapped = items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx, { lite: true, withSource: wantSources }));
         // 后台预取前几部详情（冷详情是模块实调，最慢；用户点开前先热缓存）
         if (start === 0 && !Object.keys(extra).length) {
           prewarmPosters(items.map(it => E.posterOf(it)));
@@ -1458,7 +1491,7 @@ function createApp(opts = {}) {
         const perLib = await Promise.all(libs.map(async l => {
           try {
             const { items: page } = await listItems(l, 0, Math.ceil(limit / libs.length));
-            return page.map(it => E.seriesItem(it, registerSeries(l, it), ctx, { lite: true }));
+            return page.map(it => E.seriesItem(it, registerSeries(l, it), ctx, { lite: true, withSource: wantSources }));
           } catch { return []; }
         }));
         const items = perLib.flat();
@@ -1509,34 +1542,21 @@ function createApp(opts = {}) {
     if ((m = /^\/Shows\/([^/]+)\/Seasons$/.exec(p))) {
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, { error: 'not found' });
-      const detail = await loadDetail(rec);
-      const seasons = [...new Set((detail.episodeItems || []).map(ep => Number(ep.season || ep.seasonNumber || detail.season || 1) || 1))];
-      const items = (seasons.length ? seasons : [1]).map(s => E.seasonItem(rec, detail, ctx, s));
+      const items = await seasonsOf(rec, ctx);
       return send(res, 200, { Items: items, TotalRecordCount: items.length });
     }
     if ((m = /^\/Shows\/([^/]+)\/Episodes$/.exec(p))) {
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, { error: 'not found' });
-      const detail = await loadDetail(rec);
       const seasonFilter = q.get('SeasonId') || q.get('Season');
       const sNum = seasonFilter
         ? (Number(String(seasonFilter).split('-s').pop()) || Number(seasonFilter)) : 0;
-      // 先按季过滤+分页再映射，只构造当页条目（此前全量映射再切片）
-      const indexed = (detail.episodeItems || []).map((ep, i) => ({ ep, i }))
-        .filter(({ ep }) => !sNum ||
-          (Number(ep.season || ep.seasonNumber || detail.season || 1) || 1) === sNum);
-      const start = Math.max(0, Number(q.get('StartIndex') || 0));
-      const limit = Math.min(1000, Math.max(1, Number(q.get('Limit') || 500)));
-      const page = indexed.slice(start, start + limit)
-        .map(({ ep, i }) => { const { _ep, ...rest } = E.episodeItem(rec, detail, ep, i, ctx); return rest; });
-      // 选集打开即后台预解析当页前 2 集（最可能点的），点播放时秒开
-      for (const entry of indexed.slice(start, start + 2)) {
-        const item = E.episodeItem(rec, detail, entry.ep, entry.i, ctx);
-        prefetchPlayable(rec,
-          { id: item._ep.id, epLink: item._ep.epLink, epNumber: item._ep.epNumber },
-          item._ep.id, true);
-      }
-      return send(res, 200, { Items: page, TotalRecordCount: indexed.length });
+      const { items, total } = await episodesOf(rec, ctx, {
+        seasonNum: sNum,
+        start: Math.max(0, Number(q.get('StartIndex') || 0)),
+        limit: Math.min(1000, Math.max(1, Number(q.get('Limit') || 500))),
+      });
+      return send(res, 200, { Items: items, TotalRecordCount: total });
     }
     if ((m = /^\/(?:Users\/[^/]+\/)?Items\/([^/]+)$/.exec(p))) {
       const lib = libraryById(m[1]);
@@ -1572,7 +1592,7 @@ function createApp(opts = {}) {
     }
 
     // 播放
-    if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(p))) {
+    if ((m = /^\/(?:Users\/[^/]+\/)?Items\/([^/]+)\/PlaybackInfo$/.exec(p))) {
       if (method === 'POST') await readBody(req);
       notePreloadHit(m[1]);
       preloadNextEpisode(m[1]); // 兜底触发：不发 Sessions/Playing 的客户端也预加载下一集
@@ -1735,6 +1755,30 @@ function createApp(opts = {}) {
     return send(res, 404, { error: 'unhandled: ' + method + ' ' + p });
   }
 
+  async function seasonsOf(rec, ctx) {
+    const detail = await loadDetail(rec);
+    const seasons = [...new Set((detail.episodeItems || []).map(ep => Number(ep.season || ep.seasonNumber || detail.season || 1) || 1))];
+    return (seasons.length ? seasons : [1]).map(s => E.seasonItem(rec, detail, ctx, s));
+  }
+
+  async function episodesOf(rec, ctx, { seasonNum = 0, start = 0, limit = 500 } = {}) {
+    const detail = await loadDetail(rec);
+    // 先按季过滤+分页再映射，只构造当页条目（此前全量映射再切片）
+    const indexed = (detail.episodeItems || []).map((ep, i) => ({ ep, i }))
+      .filter(({ ep }) => !seasonNum ||
+        (Number(ep.season || ep.seasonNumber || detail.season || 1) || 1) === seasonNum);
+    const page = indexed.slice(start, start + limit)
+      .map(({ ep, i }) => { const { _ep, ...rest } = E.episodeItem(rec, detail, ep, i, ctx); return rest; });
+    // 选集打开即后台预解析当页前 2 集（最可能点的），点播放时秒开
+    for (const entry of indexed.slice(start, start + 2)) {
+      const item = E.episodeItem(rec, detail, entry.ep, entry.i, ctx);
+      prefetchPlayable(rec,
+        { id: item._ep.id, epLink: item._ep.epLink, epNumber: item._ep.epNumber },
+        item._ep.id, true);
+    }
+    return { items: page, total: indexed.length };
+  }
+
   async function resolvePlayable(rec) {
     if (rec.kind === 'episode') {
       const seriesRec = store.getItem(rec.parentId) || rec;
@@ -1758,8 +1802,7 @@ function createApp(opts = {}) {
       // 集详情打开即预取播放解析+解密（SenPlayer 点集先拉详情再 PlaybackInfo）
       if (seriesRec) prefetchPlayable(seriesRec, rec, rec.id, true);
       delete item._ep;
-      item.MediaSources = [E.mediaSource(rec.id, { name: '在线播放', url: 'x.mp4' }, 0, ctx)];
-      item.Path = item.MediaSources[0].Path;
+      E.attachSource(item, rec.id, ctx, containerByWidget.get(rec.widgetId));
       return item;
     }
     const metaItem = (rec.meta && rec.meta.item) || { title: rec.title, posterPath: rec.meta && rec.meta.poster };
@@ -1777,6 +1820,14 @@ function createApp(opts = {}) {
     if (Array.isArray(detail.episodeItems)) {
       item.ChildCount = detail.episodeItems.length;
       item.RecursiveItemCount = detail.episodeItems.length;
+      item.UserData.UnplayedItemCount = detail.episodeItems.length;
+    }
+    // 剧/电影详情带合成源（指向首集，stream 端点按剧 ID 解析首集）：
+    // NextSee 详情页直接看条目 MediaSources 判定可播放源，缺了就报
+    // 「暂无可播放源」且不调 PlaybackInfo。真 Emby Series 无此字段，
+    // 但 Type/IsFolder 不变，SenPlayer/Infuse 仍走季/集路径不受影响。
+    if (ctx.token && ctx.serverUrl) {
+      E.attachSource(item, rec.id, ctx, containerByWidget.get(rec.widgetId));
     }
     return item;
   }

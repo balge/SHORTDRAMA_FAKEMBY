@@ -93,7 +93,10 @@ function baseFields(item, ctx, lite = false) {
 }
 
 // 列表/搜索结果 -> Series（短剧默认剧集；mediaType=movie 时 Movie）
-function seriesItem(item, rec, ctx, { lite = false } = {}) {
+// withSource：客户端在 Fields 里要了 MediaSources 时给合成源。NextSee 等
+// 客户端详情页直接看条目 MediaSources 判定「可播放源」，没有就报暂无源，
+// 不会再去调 PlaybackInfo（SenPlayer/Infuse 走 PlaybackInfo 所以一直正常）。
+function seriesItem(item, rec, ctx, { lite = false, withSource = false } = {}) {
   const fields = baseFields(item, ctx, lite);
   const isMovie = String(item.mediaType || '').toLowerCase() === 'movie';
   const out = {
@@ -104,20 +107,28 @@ function seriesItem(item, rec, ctx, { lite = false } = {}) {
     IsFolder: !isMovie,
     ParentId: rec.libraryId || undefined,
     Status: 'Continuing',
+    LocationType: 'FileSystem',
+    CanDelete: false, CanDownload: false,
     UserData: userDataOf(ctx.store, ctx.userId, rec.id, ctx.userDataMap),
   };
   if (Array.isArray(item.episodeItems) && item.episodeItems.length) {
     out.ChildCount = item.episodeItems.length;
     out.RecursiveItemCount = item.episodeItems.length;
+    out.UserData.UnplayedItemCount = item.episodeItems.length;
   }
   if (rec.platform) out.Overview = [fields.Overview, '来源：' + rec.platform].filter(Boolean).join('\n');
   if (lite) { delete out.Status; }
+  if ((isMovie || withSource) && ctx.token && ctx.serverUrl) {
+    attachSource(out, rec.id, ctx, ctx.containerFor && ctx.containerFor(rec.widgetId));
+  }
   return out;
 }
 
 function seasonItem(seriesRec, detail, ctx, season = 1) {
   const fields = baseFields(detail || {}, ctx);
   const count = Array.isArray(detail && detail.episodeItems) ? detail.episodeItems.length : 0;
+  const userData = userDataOf(ctx.store, ctx.userId, seasonId(seriesRec.id, season), ctx.userDataMap);
+  if (count) userData.UnplayedItemCount = count;
   return {
     Name: '第 ' + season + ' 季',
     ServerId: ctx.serverId,
@@ -126,9 +137,11 @@ function seasonItem(seriesRec, detail, ctx, season = 1) {
     IndexNumber: season,
     ParentId: seriesRec.id, SeriesId: seriesRec.id, SeriesName: fields.Name,
     ChildCount: count, RecursiveItemCount: count,
+    LocationType: 'FileSystem',
+    ProductionYear: fields.ProductionYear,
     ImageTags: fields.ImageTags, BackdropImageTags: fields.BackdropImageTags,
     Overview: fields.Overview,
-    UserData: userDataOf(ctx.store, ctx.userId, seasonId(seriesRec.id, season), ctx.userDataMap),
+    UserData: userData,
   };
 }
 
@@ -144,7 +157,7 @@ function episodeItem(seriesRec, detail, ep, index, ctx) {
   const epPoster = posterOf(ep) || posterOf(detail || {});
   const primaryTag = epPoster ? sha(epPoster, 12)
     : placeholderTag(clean(detail && detail.title) || title);
-  return {
+  const out = {
     Name: paid ? title + '（付费）' : title,
     ServerId: ctx.serverId,
     Id: id,
@@ -155,11 +168,21 @@ function episodeItem(seriesRec, detail, ep, index, ctx) {
     SeriesId: seriesRec.id, SeriesName: clean(detail && detail.title),
     ImageTags: { Primary: primaryTag },
     SeriesPrimaryImageTag: primaryTag,
-    RunTimeTicks: runtimeTicksOf(ep),
+    RunTimeTicks: runtimeTicksOf(ep) || runtimeTicksOf(detail),
+    ProductionYear: yearOf(ep) || yearOf(detail),
+    LocationType: 'FileSystem',
+    CanDelete: false, CanDownload: false,
     Overview: [clean(ep.description), paid ? '付费/锁定剧集' : ''].filter(Boolean).join('\n') || undefined,
     UserData: userDataOf(ctx.store, ctx.userId, id, ctx.userDataMap),
     _ep: { id, epNumber, season, epLink: ep.link || ep.id || seriesRec.link, index, paid },
   };
+  // 选集列表也带合成源：NextSee 从 Episodes 条目的 MediaSources 判定
+  // 可播放源，缺了整剧显示「暂无可播放源」。内部注册路径 ctx 无 token
+  // 不带（只用 _ep），不污染落库数据。体积靠 gzip/brotli 压。
+  if (ctx.token && ctx.serverUrl) {
+    attachSource(out, id, ctx, ctx.containerFor && ctx.containerFor(seriesRec.widgetId));
+  }
+  return out;
 }
 
 function containerOf(url) {
@@ -187,22 +210,44 @@ function mediaSource(itemId, stream, index, ctx) {
     IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false, RequiresLooping: false,
     SupportsProbing: true, VideoType: 'VideoFile',
     ...(stream.bitrate ? { Bitrate: stream.bitrate } : {}),
+    ...(stream.runtimeTicks ? { RunTimeTicks: stream.runtimeTicks } : {}),
+    RequiredHttpHeaders: {},
     MediaStreams: [
-      { Index: 0, Type: 'Video', IsDefault: true,
+      { Index: 0, Type: 'Video', IsDefault: true, IsInterlaced: false,
         DisplayTitle: stream.width && stream.height
           ? Math.min(stream.width, stream.height) + 'p' : '视频',
         ...(stream.width ? { Width: stream.width } : {}),
         ...(stream.height ? { Height: stream.height } : {}),
         ...(stream.bitrate ? { BitRate: stream.bitrate } : {}) },
-      { Index: 1, Type: 'Audio', IsDefault: true, DisplayTitle: '音频' },
+      { Index: 1, Type: 'Audio', IsDefault: true, DisplayTitle: '音频', Language: 'chi' },
     ],
     DefaultAudioStreamIndex: 1,
+    DefaultSubtitleStreamIndex: -1,
     Formats: [],
   };
+}
+
+// 合成源：还没解析出真实线路时先给客户端一个可播放源占位，stream 端点
+// 现解析下发。详情/选集条目带它，NextSee 才认有源；容器用平台记忆值，
+// 标错容器会让播放器选错解析器（红果 mp4 / 火龙 m3u8）。
+function syntheticSource(itemId, ctx, container) {
+  const c = container || 'mp4';
+  return mediaSource(itemId, { name: '在线播放', url: 'x.' + c, container: c }, 0, ctx);
+}
+
+// 给条目挂 MediaSources + 条目级 Path/MediaStreams/Container（真 Emby
+// Episode/Movie 详情三处都有，客户端取哪处都能判定有源）。
+function attachSource(item, itemId, ctx, container) {
+  const ms = syntheticSource(itemId, ctx, container);
+  item.MediaSources = [ms];
+  item.Path = ms.Path;
+  item.MediaStreams = ms.MediaStreams;
+  item.Container = ms.Container;
+  return item;
 }
 
 module.exports = {
   TICKS, seriesId, seasonId, episodeId, libraryId, genreId, parseGenreId,
   clean, posterOf, backdropOf, genresOf, userDataOf,
-  seriesItem, seasonItem, episodeItem, mediaSource, containerOf,
+  seriesItem, seasonItem, episodeItem, mediaSource, syntheticSource, attachSource, containerOf,
 };

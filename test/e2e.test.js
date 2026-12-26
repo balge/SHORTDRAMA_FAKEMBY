@@ -172,3 +172,67 @@ test('进度/收藏/已看/Resume/NextUp', async () => {
   const played = await req('/Users/' + userId + '/PlayedItems/' + ep.Id, { method: 'POST', body: '{}' });
   assert.equal(played.body.Played, true);
 });
+
+test('NextSee 兼容：详情/选集带源、文件夹式浏览、剧 PlaybackInfo 非空', async () => {
+  const first = globalThis._first;
+  // 剧详情直接带 MediaSources/Path/MediaStreams（NextSee 据此判定可播放源）
+  const detail = await req('/Users/' + userId + '/Items/' + first.Id +
+    '?Fields=MediaSources,MediaStreams,Path,ChildCount');
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.Type, 'Series');
+  assert.ok(Array.isArray(detail.body.MediaSources) && detail.body.MediaSources.length >= 1,
+    'Series 详情应带 MediaSources');
+  const ms = detail.body.MediaSources[0];
+  assert.equal(ms.SupportsDirectPlay, true);
+  assert.ok(ms.Path.includes('api_key='), ms.Path);
+  assert.ok(ms.DirectStreamUrl.includes('/Videos/' + first.Id + '/stream'));
+  assert.ok(detail.body.Path, '条目级 Path');
+  assert.ok(detail.body.MediaStreams.some(s => s.Type === 'Video'));
+  assert.ok(detail.body.MediaStreams.some(s => s.Type === 'Audio'));
+  assert.equal(detail.body.ChildCount, 120);
+  assert.equal(detail.body.RecursiveItemCount, 120);
+
+  // 文件夹式浏览：ParentId=剧 -> 季，ParentId=季 -> 集（集带源）
+  const seasons = await req('/Users/' + userId + '/Items?ParentId=' + first.Id +
+    '&IncludeItemTypes=Season');
+  assert.equal(seasons.body.Items.length, 1);
+  assert.equal(seasons.body.Items[0].Type, 'Season');
+  assert.equal(seasons.body.Items[0].ChildCount, 120);
+  const seasonId = seasons.body.Items[0].Id;
+  const epsByParent = await req('/Users/' + userId + '/Items?ParentId=' + seasonId +
+    '&IncludeItemTypes=Episode&Limit=5');
+  assert.equal(epsByParent.body.TotalRecordCount, 120);
+  assert.equal(epsByParent.body.Items.length, 5);
+  for (const ep of epsByParent.body.Items) {
+    assert.ok(ep.MediaSources && ep.MediaSources.length >= 1, '选集条目应带 MediaSources');
+    assert.ok(ep.MediaSources[0].DirectStreamUrl.includes('api_key='));
+    assert.ok(ep.Path && ep.MediaStreams.length >= 2);
+    assert.equal(ep.SeriesId, first.Id);
+    assert.equal(ep.SeasonId, seasonId);
+  }
+  // SeriesId / SeasonId 查询形态
+  const epsBySeries = await req('/Users/' + userId + '/Items?SeriesId=' + first.Id +
+    '&IncludeItemTypes=Episode&Limit=3');
+  assert.equal(epsBySeries.body.Items.length, 3);
+  assert.ok(epsBySeries.body.Items[0].MediaSources.length >= 1);
+  const epsBySeason = await req('/Items?SeasonId=' + seasonId + '&Limit=3');
+  assert.equal(epsBySeason.body.Items.length, 3);
+
+  // PlaybackInfo 对 Series ID：返回首集源不为空；Users 前缀变体也通
+  const info = await req('/Items/' + first.Id + '/PlaybackInfo', { method: 'POST', body: '{}' });
+  assert.equal(info.status, 200);
+  assert.ok(info.body.MediaSources.length >= 1, 'Series PlaybackInfo 不应为空');
+  assert.ok(info.body.MediaSources[0].DirectStreamUrl.includes('api_key='));
+  assert.ok(info.body.PlaySessionId);
+  const info2 = await req('/Users/' + userId + '/Items/' + globalThis._ep1.Id + '/PlaybackInfo',
+    { method: 'POST', body: '{}' });
+  assert.equal(info2.status, 200);
+  assert.ok(info2.body.MediaSources.length >= 1);
+
+  // 库列表 Fields=MediaSources 时条目带源；不带 Fields 不强塞（体积）
+  const views = await req('/Users/' + userId + '/Views');
+  const lib = views.body.Items[0];
+  const withFields = await req('/Users/' + userId + '/Items?ParentId=' + lib.Id +
+    '&Fields=MediaSources&Limit=2');
+  assert.ok(withFields.body.Items[0].MediaSources.length >= 1);
+});
