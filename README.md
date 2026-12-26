@@ -17,15 +17,53 @@
 - **管理面板**：深色影院风后台，媒体库卡片带书架风格封面，勾选启用/改名/排序、账号管理、模块包状态、缓存状态、导入自备模块，手机浏览器可直接用。
 - **数据缓存**：库列表 15 分钟（榜单 30 分钟）、详情选集 1 小时、聚合搜索 5 分钟、库封面 6 小时，落盘 SQLite 重启不丢；过期先返回旧数据后台刷新不阻塞，面板可手动刷新单个/全部库或一键清理。播放解析不缓存（签名会过期）。上限 2000 条 / 64MB，超限按最近最少使用淘汰；模块包更新后缓存自动失效。
 
-## 快速开始（Docker）
+## 快速开始（Docker 镜像）
 
-安装即用，什么都不用配置（模块包地址已内置官方地址）：
+公开镜像（linux/amd64 + linux/arm64，push main 自动构建）：
+
+```bash
+docker pull ghcr.io/balge/shortdrama-fakemby:latest
+```
+
+用 Docker Compose 安装即用，什么都不用配置（模块包地址已内置官方地址）。新建 `docker-compose.yml`：
+
+```yaml
+services:
+  shortdrama-fakemby:
+    image: ghcr.io/balge/shortdrama-fakemby:latest
+    container_name: shortdrama-fakemby
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    environment:
+      TZ: Asia/Shanghai
+      SERVER_NAME: 短剧
+    volumes:
+      - ./data:/data
+```
+
+```bash
+docker compose up -d
+# 更新镜像：docker compose pull && docker compose up -d
+```
+
+也可以不用 Compose 直接跑：
+
+```bash
+docker run -d --name shortdrama-fakemby --restart unless-stopped \
+  -p 8096:8096 -e TZ=Asia/Shanghai -v ./data:/data \
+  ghcr.io/balge/shortdrama-fakemby:latest
+```
+
+打开 `http://你的IP:8096` 进入管理面板。面板密码未配置时首次启动自动生成强密码，打印在容器日志（`docker compose logs`）并存于 `data/panel-password.txt`。用该密码登录面板 → 创建 Emby 账号 → 播放器添加服务器 `http://你的IP:8096`，用该账号登录。
+
+### 从源码构建
+
+克隆本仓库后，仓库自带的 `docker-compose.yml` 是源码构建版：
 
 ```bash
 docker compose up -d --build
 ```
-
-打开 `http://你的IP:8096` 进入管理面板。面板密码未配置时首次启动自动生成强密码，打印在容器日志（`docker compose logs`）并存于 `data/panel-password.txt`。用该密码登录面板 → 创建 Emby 账号 → 播放器添加服务器 `http://你的IP:8096`，用该账号登录。
 
 > 公网部署请务必套 HTTPS 反向代理（Caddy/Nginx），面板与 Emby 共用端口。
 
