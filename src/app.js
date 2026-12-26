@@ -1375,6 +1375,14 @@ function createApp(opts = {}) {
     const metaItem = (rec.meta && rec.meta.item) || { title: rec.title, posterPath: rec.meta && rec.meta.poster };
     if (!withDetail) return E.seriesItem(metaItem, rec, ctx);
     const detail = await loadDetail(rec).catch(() => metaItem);
+    // 剧详情打开即预解析首集（用户看简介/选集的几秒足够冷解析完成大半）
+    const firstEp = (detail.episodeItems || [])[0];
+    if (firstEp) {
+      const epItem = E.episodeItem(rec, detail, firstEp, 0, ctx);
+      prefetchPlayable(rec,
+        { id: epItem._ep.id, epLink: epItem._ep.epLink, epNumber: epItem._ep.epNumber },
+        epItem._ep.id);
+    }
     const merged = { ...metaItem, ...detail };
     const item = E.seriesItem(merged, rec, ctx);
     if (Array.isArray(detail.episodeItems)) {
@@ -1406,7 +1414,16 @@ function createApp(opts = {}) {
           for (const it of items.slice(0, 2)) {
             const rec = registerSeries(lib, it);
             const hit = cache.peek('detail:' + rec.id);
-            if (!hit || !hit.fresh) await loadDetail(rec).catch(() => {});
+            const detail = (!hit || !hit.fresh)
+              ? await loadDetail(rec).catch(() => null) : hit.value;
+            // 前排剧首集播放预解析+预下载，首页点进去直接秒开
+            const firstEp = detail && (detail.episodeItems || [])[0];
+            if (firstEp) {
+              const epItem = E.episodeItem(rec, detail, firstEp, 0, ctxFor(null));
+              prefetchPlayable(rec,
+                { id: epItem._ep.id, epLink: epItem._ep.epLink, epNumber: epItem._ep.epNumber },
+                epItem._ep.id);
+            }
           }
         } catch {}
         warmState.libsDone++;
