@@ -86,7 +86,7 @@ node server.js
 | `TOKEN_SECRET` | 由面板密码派生 | 会话密钥，可选显式设置随机串 |
 | `SERVER_NAME` | `短剧` | 播放器里显示的服务器名 |
 | `DATA_DIR` | `./data` | SQLite、模块 storage、缓存目录 |
-| `BUNDLE_MD5_URL` / `BUNDLE_ENC_URL` / `DECRYPT_URL` | 内置官方地址 `https://file.20110827.xyz/shortdrama-bundle/...` | 加密模块包与解密服务地址，一般不用改；环境变量或面板配置可覆盖 |
+| `BUNDLE_MD5_URL` / `BUNDLE_ENC_URL` / `DECRYPT_URL` | 内置（默认无需配置） | 加密模块包与解密服务地址已内置，一般不用改；如需自建分发，可用环境变量或面板配置覆盖 |
 | `UPDATE_INTERVAL_MIN` | `360` | 模块包轮询间隔（分钟），0 关闭 |
 | `MODULE_DIR` | 空 | 本地明文模块目录（自备模块/开发用，启动时加载其中 .js） |
 | `STREAM_PROXY` | `auto` | `auto`=带防盗链头才代理，`always`/`never` |
