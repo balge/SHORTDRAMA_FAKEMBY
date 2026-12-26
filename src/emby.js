@@ -9,8 +9,11 @@ const sha = (s, n = 24) => crypto.createHash('sha1').update(String(s)).digest('h
 // 同剧跨库同一 ID：只由 widgetId+link 决定，与所在库无关
 const seriesId = (widgetId, link) => 'sd-' + sha(widgetId + '|' + link);
 const seasonId = (sid, season = 1) => sid + '-s' + season;
-const episodeId = (widgetId, seriesLink, epLink, epNumber) =>
-  'sd-ep-' + sha(widgetId + '|' + seriesLink + '|' + (epLink || '') + '|' + epNumber);
+// 季号进 ID：多季剧各季集号都从 1 起、epLink 又常与剧 link 相同，不带季号
+// 会撞 ID（进度/预加载下一集全乱）。第一季保持旧形态，已有进度 ID 不失效。
+const episodeId = (widgetId, seriesLink, epLink, epNumber, season = 1) =>
+  'sd-ep-' + sha(widgetId + '|' + seriesLink + '|' + (epLink || '') + '|' +
+    (season > 1 ? 's' + season + ':' : '') + epNumber);
 const libraryId = key => 'sd-lib-' + sha(key, 16);
 const genreId = (paramName, value) =>
   'sd-genre-' + Buffer.from(JSON.stringify({ p: paramName, v: value })).toString('base64url');
@@ -132,7 +135,7 @@ function seasonItem(seriesRec, detail, ctx, season = 1) {
 function episodeItem(seriesRec, detail, ep, index, ctx) {
   const season = Number(ep.season || ep.seasonNumber || (detail && detail.season) || 1) || 1;
   const epNumber = Number(ep.episode || ep.episodeNumber || index + 1) || index + 1;
-  const id = episodeId(seriesRec.widgetId, seriesRec.link, ep.link || ep.id, epNumber);
+  const id = episodeId(seriesRec.widgetId, seriesRec.link, ep.link || ep.id, epNumber, season);
   const paid = !!(ep.paid || ep.locked || ep.isPaid || ep.vip);
   const title = clean(ep.title) && !/^第\s*\d+\s*集$/.test(clean(ep.title))
     ? clean(ep.title) : '第 ' + epNumber + ' 集';

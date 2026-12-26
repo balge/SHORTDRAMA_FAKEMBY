@@ -55,6 +55,7 @@ function createApp(opts = {}) {
   const runtime = new WidgetRuntime({ dataDir });
   const streamSources = new Map(); // sourceId -> {url, headers, at}
   const segmentStore = new Map(); // segKey -> {body|url, headers, contentType, at}
+  let activeStreams = 0; // 正在下发的 stream 数，下一集预加载据此限速让路
   const SEGMENT_TTL = 30 * 60000;
   function pruneSegments() {
     const now = Date.now();
@@ -68,10 +69,12 @@ function createApp(opts = {}) {
   // 分片字节/上游地址存内存表，端点凭 key + segKey 取数。
   function rewritePlaylist(text, { itemId, sourceId, token, baseUrl, headers }) {
     pruneSegments();
-    let n = 0;
     const segUrl = entry => {
-      const key = sourceId + '-seg-' + (n++);
-      segmentStore.set(key, { ...entry, at: Date.now() });
+      // 确定性 key：下一集预加载时预拉的首分片字节，正式播放改写同一列表时能命中
+      const ident = entry.url || ('body:' + crypto.createHash('sha1').update(entry.body).digest('hex'));
+      const key = sourceId + '-seg-' + crypto.createHash('sha1').update(ident).digest('hex').slice(0, 16);
+      const prev = segmentStore.get(key);
+      segmentStore.set(key, { ...entry, ...(prev && prev.body && !entry.body ? { body: prev.body } : {}), at: Date.now() });
       return '/emby/Videos/' + itemId + '/segment?MediaSourceId=' + encodeURIComponent(sourceId) +
         '&seg=' + encodeURIComponent(key) + (token ? '&api_key=' + encodeURIComponent(token) : '');
     };
@@ -468,13 +471,13 @@ function createApp(opts = {}) {
   // 头部到齐即可解析解密计划，样本下载完整即解密并刷盘，响应端跟随
   // 已刷盘字节数下发。签名过期失败时失效解析缓存重解析一次。
   const mediaJobs = new Map(); // file -> job
-  function startMediaJob(itemId, source, rec, epRec) {
+  function startMediaJob(itemId, source, rec, epRec, opts = {}) {
     const file = mediaFileOf(itemId);
     const existing = mediaJobs.get(file);
     if (existing) return existing;
     const job = {
       file, tmp: file + '.tmp-' + process.pid, total: 0, flushed: 0,
-      done: false, error: null, waiters: [],
+      done: false, error: null, waiters: [], background: !!opts.background,
       notify() { const w = this.waiters.splice(0); for (const fn of w) fn(); },
       waitChange(ms = 30000) {
         return new Promise(r => { const t = setTimeout(r, ms); this.waiters.push(() => { clearTimeout(t); r(); }); });
@@ -528,8 +531,18 @@ function createApp(opts = {}) {
       job.flushed = upto;
       job.notify();
     };
+    const paceStart = Date.now();
+    let paceBytes = 0;
     try {
       for await (const chunk of r.body) {
+        // 后台预加载限速让路：当前集在播时压到约 800KB/s，空闲约 3MB/s，
+        // 一集 13–27MB 仍能在当前集播完前下完，不抢播放带宽。
+        if (job.background) {
+          paceBytes += chunk.length;
+          const cap = activeStreams > 0 ? 800 * 1024 : 3 * 1024 * 1024;
+          const wait = paceBytes / cap * 1000 - (Date.now() - paceStart);
+          if (wait > 0) await new Promise(r2 => setTimeout(r2, Math.min(wait, 2000)));
+        }
         pending = pending.length ? Buffer.concat([pending, chunk]) : Buffer.from(chunk);
         const downloaded = job.flushed + pending.length;
         if (!plan) {
@@ -569,10 +582,10 @@ function createApp(opts = {}) {
       await new Promise(res => out.end(res));
     }
   }
-  async function decryptedMediaFile(itemId, source, rec, epRec) {
+  async function decryptedMediaFile(itemId, source, rec, epRec, opts = {}) {
     const cached = cachedMediaFile(itemId);
     if (cached) return cached;
-    return startMediaJob(itemId, source, rec, epRec).promise;
+    return startMediaJob(itemId, source, rec, epRec, opts).promise;
   }
   // 跟随流式解密下发：等请求起点字节刷盘后开始发，后续边刷边发。
   async function serveMediaJob(req, res, job) {
@@ -711,6 +724,126 @@ function createApp(opts = {}) {
     if (prefetchActive < 2 || (priority && prefetchActive < 3)) run();
     else if (priority) prefetchQueue.unshift(run);
     else prefetchQueue.push(run);
+  }
+  // 下一集预加载：当前集开始播放即后台预解析+预下载下一集（只 1 集），
+  // 连播切集秒开。并发 1 路、下载限速让路当前播放（见 streamDecryptToFile
+  // 的 job.background）；面板可开关，配置落盘。红果预下载解密明文，
+  // 302 平台预解析缓存，HLS 预拉播放列表+首分片字节。
+  const preloadState = {
+    enabled: store.configGet('preloadNext', { enabled: true }).enabled !== false,
+    triggered: 0, hits: 0, active: null, last: [],
+  };
+  const preloadedIds = new Set(); // 已预加载完成、等用户切过去的集（命中计数）
+  const preloadQueued = new Set();
+  const preloadQueue = [];
+  let preloadRunning = false;
+  const preloadTriggerAt = new Map(); // itemId -> 上次触发时间（同集防重复触发）
+  function recordPreload(entry) {
+    preloadState.last.unshift({ at: Date.now(), ...entry });
+    preloadState.last = preloadState.last.slice(0, 10);
+  }
+  function preloadNextEpisode(itemId) {
+    if (!preloadState.enabled || !itemId) return;
+    const now = Date.now();
+    if (now - (preloadTriggerAt.get(itemId) || 0) < 10 * 60000) return;
+    preloadTriggerAt.set(itemId, now);
+    if (preloadTriggerAt.size > 200) preloadTriggerAt.delete(preloadTriggerAt.keys().next().value);
+    const task = { itemId, cancelled: false };
+    // 用户跳集：排队中的旧预加载作废，只留最新一次触发的下一集
+    for (const t of preloadQueue) t.cancelled = true;
+    preloadQueue.length = 0;
+    preloadQueue.push(task);
+    pumpPreload();
+  }
+  async function pumpPreload() {
+    if (preloadRunning) return;
+    const task = preloadQueue.shift();
+    if (!task) return;
+    preloadRunning = true;
+    try { if (!task.cancelled) await runPreloadNext(task.itemId); }
+    catch {} finally {
+      preloadRunning = false;
+      pumpPreload();
+    }
+  }
+  async function runPreloadNext(itemId) {
+    const rec = store.getItem(itemId);
+    if (!rec) return;
+    let seriesRec, curIndex;
+    if (rec.kind === 'episode') {
+      seriesRec = store.getItem(rec.parentId);
+      curIndex = rec.epIndex ?? 0;
+    } else {
+      seriesRec = rec; curIndex = 0; // 播的是剧条目本身（首集），下一集是第 2 集
+    }
+    if (!seriesRec) return;
+    const detail = await loadDetail(seriesRec).catch(() => null);
+    const eps = (detail && detail.episodeItems) || [];
+    const nextEp = eps[curIndex + 1]; // episodeItems 平铺含各季，季末自然跨季首集
+    if (!nextEp) return;
+    const epItem = E.episodeItem(seriesRec, detail, nextEp, curIndex + 1, ctxFor(null));
+    const nextId = epItem._ep.id;
+    const epRec = { id: nextId, epLink: epItem._ep.epLink, epNumber: epItem._ep.epNumber };
+    const label = {
+      seriesTitle: seriesRec.title || detail.title || '',
+      platform: seriesRec.platform || '',
+      fromEp: curIndex + 1, toEp: curIndex + 2,
+      season: epItem._ep.season || 1,
+    };
+    if (preloadQueued.has(nextId) || prefetching.has(nextId)) return;
+    if (cachedMediaFile(nextId)) {
+      preloadedIds.add(nextId);
+      recordPreload({ ...label, status: '已缓存' });
+      return;
+    }
+    preloadQueued.add(nextId);
+    preloadState.triggered++;
+    preloadState.active = { ...label, at: Date.now() };
+    const t0 = Date.now();
+    try {
+      const streams = await loadStreams(seriesRec, epRec);
+      const cencStream = streams.find(s => s.cenc);
+      if (cencStream) {
+        await decryptedMediaFile(nextId, cencStream, seriesRec, epRec, { background: true });
+      } else {
+        // HLS：预拉播放列表并缓存首分片字节；302 直链：解析结果已进缓存即完成
+        const s0 = streams[0];
+        if (s0) await preloadHlsHead(nextId, s0).catch(() => {});
+      }
+      preloadedIds.add(nextId);
+      recordPreload({ ...label, status: '完成', ms: Date.now() - t0 });
+    } catch (e) {
+      recordPreload({ ...label, status: '失败', ms: Date.now() - t0 });
+    } finally {
+      preloadQueued.delete(nextId);
+      preloadState.active = null;
+    }
+  }
+  async function preloadHlsHead(itemId, source) {
+    let text = null, baseUrl = source.url;
+    if (source.dataBody && /mpegurl/i.test(source.dataContentType || '')) {
+      text = source.dataBody.toString('utf8');
+    } else if (/\.m3u8(\?|$)/i.test(source.url)) {
+      const r = await fetch(source.url, { headers: source.headers || {},
+        signal: AbortSignal.timeout(30000) });
+      if (!r.ok) return;
+      text = await r.text();
+    }
+    if (!text || !text.includes('#EXTM3U')) return;
+    const sourceId = itemId + '-src-0';
+    rewritePlaylist(text, { itemId, sourceId, token: null, baseUrl, headers: source.headers || {} });
+    // 首个媒体分片预拉字节进 segmentStore，正式播放改写同列表时命中
+    for (const [key, seg] of segmentStore) {
+      if (!key.startsWith(sourceId + '-seg-') || seg.body || !seg.url) continue;
+      if (/\.m3u8(\?|$)/i.test(seg.url)) continue;
+      const r = await fetch(seg.url, { headers: seg.headers || {},
+        signal: AbortSignal.timeout(30000) });
+      if (r.ok) seg.body = Buffer.from(await r.arrayBuffer());
+      break;
+    }
+  }
+  function notePreloadHit(itemId) {
+    if (preloadedIds.delete(itemId)) preloadState.hits++;
   }
   // 各平台容器形态记忆：PlaybackInfo 冷解析零等待返回合成源时用对容器。
   // 落盘持久化：重启后首播也不用等解析确认容器（红果 mp4/火龙 m3u8）。
@@ -1103,6 +1236,8 @@ function createApp(opts = {}) {
             cachedAt: (cache.peek('list:' + l.key + '|1|{}') || {}).updatedAt || null,
           })),
           cache: cache.status(), warm: warmState, images: imageStore.stats,
+          preload: { enabled: preloadState.enabled, triggered: preloadState.triggered,
+            hits: preloadState.hits, active: preloadState.active, last: preloadState.last },
         });
       }
       // 面板库封面缩略图：走面板 cookie 鉴权，img 标签同源自动带 cookie
@@ -1152,6 +1287,12 @@ function createApp(opts = {}) {
         store.configSet('libraryOverrides', overrides); libsMemo = null;
         libCoverCache.clear(); // 库名变化后书架图重生成；列表数据缓存保留
         return send(res, 200, { ok: true });
+      }
+      if (p === '/panel/api/preload' && method === 'POST') {
+        const body = await readBody(req);
+        preloadState.enabled = body.enabled !== false;
+        store.configSet('preloadNext', { enabled: preloadState.enabled });
+        return send(res, 200, { ok: true, enabled: preloadState.enabled });
       }
       if (p === '/panel/api/config' && method === 'POST') {
         const body = await readBody(req);
@@ -1433,6 +1574,8 @@ function createApp(opts = {}) {
     // 播放
     if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(p))) {
       if (method === 'POST') await readBody(req);
+      notePreloadHit(m[1]);
+      preloadNextEpisode(m[1]); // 兜底触发：不发 Sessions/Playing 的客户端也预加载下一集
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, { error: 'not found' });
       const { seriesRec, epRec } = await resolvePlayable(rec);
@@ -1470,6 +1613,10 @@ function createApp(opts = {}) {
       });
     }
     if ((m = /^\/Videos\/([^/]+)\/(stream|master\.m3u8|original\.m3u8)$/.exec(p))) {
+      notePreloadHit(m[1]);
+      preloadNextEpisode(m[1]);
+      activeStreams++;
+      res.on('close', () => { activeStreams = Math.max(0, activeStreams - 1); });
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, null);
       // 明文 MP4 已缓存：直接下发，不等播放解析（重启后 streamCache 为空，
@@ -1558,6 +1705,7 @@ function createApp(opts = {}) {
           if (runtime > 0 && pos / runtime > 0.9) { patch.Played = true; patch.PlaybackPositionTicks = 0; }
         }
         store.setUserData(user.id, itemId, patch);
+        if (p === '/Sessions/Playing') preloadNextEpisode(itemId);
         // 镜像到剧集条目，Resume/NextUp 用
         const rec = store.getItem(itemId);
         if (rec && rec.kind === 'episode' && rec.parentId) {
@@ -1678,7 +1826,7 @@ function createApp(opts = {}) {
     }
     return warmState;
   }
-  return { server, store, runtime, updater, cache, imageStore, warmHomepage, warmState, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated };
+  return { server, store, runtime, updater, cache, imageStore, warmHomepage, warmState, candidateLibraries, enabledLibraries, getBundleConfig, panelPasswordGenerated, preloadState, preloadNextEpisode };
 }
 
 module.exports = { createApp, VERSION, DEFAULT_BUNDLE_CONFIG };

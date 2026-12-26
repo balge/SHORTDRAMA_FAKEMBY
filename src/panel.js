@@ -113,6 +113,12 @@ transition:.25s;z-index:50;box-shadow:0 12px 40px rgba(0,0,0,.5);max-width:90vw;
 <button class="danger" onclick="clearCache(this)">一键清理缓存</button>
 <span class="muted" id="cacheMsg"></span></div></div>
 
+<div class="card"><h2>下一集预加载</h2>
+<p class="sub">当前集开始播放即后台预解析+预下载下一集（只 1 集，限速让路当前播放），连播切集秒开。</p>
+<div class="row"><label class="switch"><input type="checkbox" id="preloadEn" onchange="togglePreload(this)"><span></span></label>
+<span id="preloadStat" class="muted">-</span></div>
+<div id="preloadLast" style="margin-top:12px"></div></div>
+
 <div class="card"><h2>模块包</h2><p class="sub">九个平台模块的加密包，安装即用、自动更新，更新失败保留旧版。</p>
 <div class="kv" id="bundleKv"></div>
 <div class="row" style="margin-top:16px">
@@ -205,6 +211,14 @@ async function refresh(){var s=await api('/panel/api/status');window._s=s;
   kv('模块包版本',s.bundle.version||'未更新')+kv('包 md5',s.bundle.md5||'-')+
   kv('已加载模块',s.modules.map(function(m){return m.title+' '+m.version}).join('、')||'无')+
   kv('上次检查',fmtTime(s.bundle.lastCheckAt||s.bundle.checkedAt));
+ var pl=s.preload||{};$('preloadEn').checked=pl.enabled!==false;
+ $('preloadStat').textContent='已触发 '+(pl.triggered||0)+' 次 · 命中 '+(pl.hits||0)+' 次'
+  +(pl.active?(' · 正在预加载《'+pl.active.seriesTitle+'》第 '+pl.active.toEp+' 集'):'');
+ $('preloadLast').innerHTML=(pl.last||[]).length?'<table>'+pl.last.map(function(r){
+  return '<tr><td>'+esc(r.seriesTitle)+'</td><td class="muted">'+esc(r.platform)
+  +' 第 '+r.fromEp+' → '+r.toEp+' 集</td><td>'+esc(r.status)
+  +(r.ms?' · '+(r.ms/1000).toFixed(1)+'s':'')+'</td><td class="muted">'+fmtTime(r.at)+'</td></tr>'
+ }).join('')+'</table>':'<p class="muted">还没有预加载记录，播放一集后这里会显示。</p>';
  $('cfgMd5').value=s.config.bundleMd5Url||'';$('cfgEnc').value=s.config.bundleEncUrl||'';
  $('cfgDecrypt').value=s.config.decryptUrl||'';
  $('users').innerHTML=s.users.length?'<table>'+s.users.map(function(u){
@@ -243,6 +257,9 @@ function checkBundle(btn){busy(btn,async function(){
  var r=await api('/panel/api/bundle/check',{method:'POST',body:'{}'});
  $('bundleMsg').textContent=r.error?('失败：'+r.error):(r.upToDate?'已是最新':'已更新到 '+r.version);
  toast($('bundleMsg').textContent,!!r.error);refresh()})}
+function togglePreload(el){busy(null,async function(){
+ var r=await api('/panel/api/preload',{method:'POST',body:JSON.stringify({enabled:el.checked})});
+ toast(r.enabled?'下一集预加载已开启':'下一集预加载已关闭');refresh()})}
 function saveCfg(btn){busy(btn,async function(){
  await api('/panel/api/config',{method:'POST',body:JSON.stringify({
  bundleMd5Url:$('cfgMd5').value.trim(),bundleEncUrl:$('cfgEnc').value.trim(),
