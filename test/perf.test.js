@@ -137,3 +137,20 @@ test('冷解析慢时 PlaybackInfo 快速返回合成源，stream 等同一任�
 test('keep-alive 长连接开启', () => {
   assert.ok(app.server.keepAliveTimeout >= 60000);
 });
+
+test('预加载缓存命中 PlaybackInfo 零解析带 Size，响应带 content-length', async () => {
+  const eps = await req('/Shows/' + seriesId + '/Episodes?StartIndex=4&Limit=1');
+  const ep = eps.body.Items[0];
+  const file = app.mediaFileOf(ep.Id);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, Buffer.alloc(123456, 1));
+  const t0 = Date.now();
+  const info = await req('/Items/' + ep.Id + '/PlaybackInfo', { method: 'POST', body: '{}' });
+  assert.ok(Date.now() - t0 < 500, '缓存命中应立即返回');
+  assert.equal(info.body.MediaSources[0].Size, 123456, '源应带 Size 免播放器探流');
+  assert.ok(Number(info.headers.get('content-length')) > 0, '响应应带 content-length');
+  const r = await fetch(info.body.MediaSources[0].DirectStreamUrl, { headers: { range: 'bytes=0-99' } });
+  assert.equal(r.status, 206);
+  assert.match(r.headers.get('cache-control') || '', /max-age=/, '明文缓存应允许客户端缓存');
+  await r.arrayBuffer();
+});
