@@ -30,7 +30,7 @@ const DEFAULT_BUNDLE_CONFIG = {
   bundleEncUrl: 'https://file.20110827.xyz/shortdrama-bundle/bundle.enc',
   decryptUrl: 'https://file.20110827.xyz/shortdrama-bundle',
 };
-const SKIP_ENTRY = /danmu|弹幕|calendar|日历|upcoming|待播|diagnostic|诊断|log|日志|stream|播放资源|search|搜索/i;
+const SKIP_ENTRY = /danmu|弹幕|calendar|日历|upcoming|待播|diagnostic|诊断|host_?log|日志|stream|播放资源|search|搜索|openseries|打开合集/i;
 
 function createApp(opts = {}) {
   const dataDir = opts.dataDir || process.env.DATA_DIR || path.join(__dirname, '..', 'data');
@@ -166,21 +166,24 @@ function createApp(opts = {}) {
 
   // ---------- 库 ----------
   function platformOf(meta) {
-    const t = String(meta.title || meta.id || '');
+    const t = String(meta.title || (meta.meta && (meta.meta.title || meta.meta.name)) || meta.id || '');
     for (const name of ['红果', '抖音', '火龙', '七猫', '喜番', '河马', '好看', '围观', '星芽']) {
       if (t.includes(name)) return name;
     }
     return t.replace(/短剧|漫剧/g, '') || meta.id;
   }
-  let libsMemo = null; // {at, libs}：每请求多次重建库表+读配置是纯浪费
+  let libsMemo = null; // {at, sig, libs}：每请求多次重建库表+读配置是纯浪费
   function candidateLibraries() {
-    if (libsMemo && Date.now() - libsMemo.at < 3000) return libsMemo.libs;
     const metas = runtime.list();
+    const sig = metas.map(m => m.id + '@' + m.version).join(',');
+    if (libsMemo && libsMemo.sig === sig && Date.now() - libsMemo.at < 3000) return libsMemo.libs;
     const presetLibs = presets.buildLibraries(metas.map(m => ({
       id: m.id, title: m.title, modules: m.modules,
     }))) || [];
     const presetKeys = new Set(presetLibs.map(l => l.key));
-    const libs = presetLibs.map(l => ({ ...l, enabled: l.enabled !== false }));
+    const libs = presetLibs.map(l => ({ ...l, enabled: l.enabled !== false,
+      sources: [{ widgetId: l.widgetId, platform: l.platform, functionName: l.functionName,
+        entryTitle: l.name, params: l.params || {} }], sortMode: 'interleave' }));
     // 未预置入口也列为候选（默认关），面板可勾选；弹幕/日历/待播/诊断不列
     // 没有任何预置库的模块（如自备模块）默认启用其第一个入口，避免装上没库
     const presetWidgets = new Set(presetLibs.map(l => l.widgetId));
@@ -195,21 +198,55 @@ function createApp(opts = {}) {
           key, name: platformOf(m) + '·' + (entry.title || entry.functionName),
           widgetId: m.id, platform: platformOf(m), functionName: entry.functionName,
           entryTitle: entry.title || entry.functionName, params: entryFixedParams(entry),
+          sources: [{ widgetId: m.id, platform: platformOf(m), functionName: entry.functionName,
+            entryTitle: entry.title || entry.functionName, params: entryFixedParams(entry) }],
+          sortMode: 'interleave',
           enabled: !presetWidgets.has(m.id) && firstCandidate, sort: 900,
         });
         firstCandidate = false;
       }
     }
+    // 自建库（参数组合建库，借 mediavault 虚拟库多选并集语义）：多平台多入口
+    // 各带自己的参数组合，落 data 配置持久化；与预置库同级展示。
+    for (const c of customLibraries()) {
+      const srcs = (c.sources || []).filter(src => runtime.get(src.widgetId));
+      if (!srcs.length) continue;
+      const platforms = [...new Set(srcs.map(src => src.platform || platformOf(runtime.get(src.widgetId))))];
+      libs.push({
+        key: 'custom:' + c.id, custom: true, customId: c.id,
+        name: c.name, nameEn: c.nameEn || '',
+        widgetId: srcs[0].widgetId, platform: platforms.join('·'),
+        functionName: srcs[0].functionName, params: srcs[0].params || {},
+        entryTitle: srcs.map(src => (src.platform || '') + '·' + (src.entryTitle || src.functionName)).join(' + '),
+        sources: srcs, sortMode: c.sortMode || 'interleave',
+        enabled: c.enabled !== false, sort: c.sort ?? 500,
+      });
+    }
     const overrides = store.configGet('libraryOverrides', {});
     for (const l of libs) {
       l.entryTitle = l.entryTitle || l.name;
       l.sort = l.sort ?? 100;
-      const o = overrides[l.key];
-      if (o) { if (o.enabled !== undefined) l.enabled = !!o.enabled; if (o.name) l.name = o.name; if (o.sort !== undefined) l.sort = Number(o.sort); }
+      const o = l.custom ? null : overrides[l.key];
+      if (o) { if (o.enabled !== undefined) l.enabled = !!o.enabled; if (o.name) l.name = o.name; if (o.sort !== undefined) l.sort = Number(o.sort); if (o.nameEn !== undefined) l.nameEn = o.nameEn;
+        if (Array.isArray(o.sources) && o.sources.length) {
+          l.sources = o.sources.filter(src => runtime.get(src.widgetId));
+          if (l.sources.length) {
+            l.widgetId = l.sources[0].widgetId; l.functionName = l.sources[0].functionName;
+            l.params = l.sources[0].params || {};
+            l.platform = [...new Set(l.sources.map(src => src.platform))].join('·');
+            l.entryTitle = l.sources.map(src => (src.platform || '') + '·' + (src.entryTitle || src.functionName)).join(' + '); l._edited = true;
+          }
+        }
+        if (o.sortMode) l.sortMode = o.sortMode; }
       l.id = E.libraryId(l.key);
     }
-    libs.sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name, 'zh'));
-    libsMemo = { at: Date.now(), libs };
+    // 已删除的历史库（预置/候选入口库）：配置删除后不再列出，
+    // 组合建库的入口候选不受影响，随时可重新组合创建。
+    const deletedKeys = new Set(store.configGet('deletedLibraryKeys', []));
+    const visible = deletedKeys.size ? libs.filter(l => !deletedKeys.has(l.key)) : [...libs];
+    visible.sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name, 'zh'));
+    libs.length = 0; libs.push(...visible);
+    libsMemo = { at: Date.now(), sig, libs };
     return libs;
   }
   function entryFixedParams(entry) {
@@ -220,13 +257,173 @@ function createApp(opts = {}) {
     }
     return out;
   }
+  // ---- 自建库（参数组合）----
+  const customLibraries = () => {
+    const v = store.configGet('customLibraries', []);
+    return Array.isArray(v) ? v : [];
+  };
+  const saveCustomLibraries = list => { store.configSet('customLibraries', list); libsMemo = null; };
+  // 校验并归一化一条自建库定义：来源必须是已加载模块的可用入口，
+  // 参数只保留入口声明过的标量参数（页码/关键词除外），组合完全自由。
+  function sanitizeCustomLib(body, existing) {
+    const name = String(body.name || '').trim();
+    if (!name) throw new Error('库名（中文）不能为空');
+    const rawSources = Array.isArray(body.sources) ? body.sources : [];
+    if (!rawSources.length) throw new Error('至少选一个来源（平台+入口）');
+    if (rawSources.length > 12) throw new Error('来源最多 12 个');
+    const sources = rawSources.map(src => {
+      const meta = runtime.get(String(src.widgetId || ''));
+      if (!meta) throw new Error('模块未加载：' + src.widgetId);
+      // 同 functionName 多入口（如七猫各标签入口同为 loadTaggedList）时优先按 entryTitle 对齐
+      const entries = (meta.meta.modules || []).filter(e => e.functionName === src.functionName);
+      const entry = entries.find(e => src.entryTitle && (e.title || e.functionName) === src.entryTitle) || entries[0];
+      if (!entry || SKIP_ENTRY.test([entry.id, entry.title, entry.functionName].join(' '))) {
+        throw new Error('入口不可用：' + src.functionName);
+      }
+      const declared = new Map((entry.params || []).filter(pp => pp && pp.name).map(pp => [pp.name, pp]));
+      const params = { ...entryFixedParams(entry) };
+      for (const [k, v] of Object.entries(src.params || {})) {
+        if (!declared.has(k) || /^(page|keyword)$/i.test(k)) continue;
+        if (v === '' || v === null || v === undefined) { delete params[k]; continue; }
+        if (typeof v === 'object') continue;
+        params[k] = v;
+      }
+      return {
+        widgetId: meta.id, platform: platformOf(meta),
+        functionName: entry.functionName, entryTitle: entry.title || entry.functionName,
+        params,
+      };
+    });
+    const sortMode = ['interleave', 'concat', 'title'].includes(body.sortMode) ? body.sortMode : 'interleave';
+    return {
+      id: (existing && existing.id) || crypto.randomBytes(6).toString('hex'),
+      name, nameEn: String(body.nameEn || '').trim().slice(0, 60),
+      sources, sortMode,
+      enabled: body.enabled !== false,
+      sort: Number.isFinite(Number(body.sort)) ? Number(body.sort) : ((existing && existing.sort) ?? 500),
+      createdAt: (existing && existing.createdAt) || Date.now(),
+      updatedAt: Date.now(),
+    };
+  }
+  // 旧模块包参数适配：抖音「分类短剧」category 在现行包里是 input，
+  // 实际取值就是筛选剧库 genre 的 content_type 配置。面板侧映射成选择框
+  // （动态选项走已有 loadOptions_catalog_genre），模块包更新后声明自带
+  // enumeration/dynamicOptions 时本适配自动失效。
+  const BUILDER_PARAM_ALIASES = [
+    { widgetId: 'forward.meiyao.short-drama', functionName: 'loadList',
+      paramName: 'category', dynamic: 'loadOptions_catalog_genre',
+      prepend: { title: '全部分类', value: '' } },
+    // 围观/好看在 Rex 模块里声明为 input，但取值是固定枚举（围观受众/
+    // 排序/剧种、好看榜单 tab 均已实调验证），面板侧对齐成选择框；
+    // 围观题材（subject 自由词）与好看分类（tag_id 数字 id，上游无
+    // 标题映射接口）保持真输入框。模块包更新声明 enumeration 后自动失效。
+    { widgetId: 'forward.weiguan.short-drama', functionName: 'loadList',
+      paramName: 'audience',
+      options: ['全部', '男频', '女频'].map(v => ({ title: v, value: v })) },
+    { widgetId: 'forward.weiguan.short-drama', functionName: 'loadList',
+      paramName: 'order',
+      options: ['最新', '最热', '最多收藏', '7天内上新'].map(v => ({ title: v, value: v })) },
+    { widgetId: 'forward.weiguan.short-drama', functionName: 'loadList',
+      paramName: 'shortPlayType',
+      options: [{ title: '全部', value: '' }, { title: '真人剧', value: '真人剧' },
+        { title: '漫剧', value: '漫剧' }] },
+    { widgetId: 'forward.haokan.short-drama', functionName: 'loadRank',
+      paramName: 'rank',
+      options: [{ title: '热播榜', value: 'hot' }] },
+  ];
+  const builderAlias = (widgetId, functionName, paramName) =>
+    BUILDER_PARAM_ALIASES.find(a => a.widgetId === widgetId &&
+      a.functionName === functionName && a.paramName === paramName);
+  // 动态选项缓存：上游抖动时返回旧选项，不让下拉只剩静态兜底一项。
+  // 落盘持久化：容器重启后冷启动也能立即出全部选项（如抖音分类 48 项），
+  // 不等上游动态接口；过期后后台刷新失败仍用旧选项兜底。
+  const dynOptionsCache = new Map(Object.entries(
+    store.configGet('dynOptionsCache', {}) || {})); // widgetId|dyn -> {at, options}
+  const saveDynOptionsCache = () => {
+    try { store.configSet('dynOptionsCache', Object.fromEntries(dynOptionsCache)); } catch {}
+  };
+  const DYN_OPTIONS_TTL = 30 * 60000;
+  // 构建器元数据：全部平台×入口×参数（静态选项直出，动态选项标记待面板按需拉）
+  let builderMemo = null; // {sig, meta}：模块不变时面板 status 不重建
+  function builderMeta() {
+    const sig = runtime.list().map(m => m.id + '@' + m.version).join(',');
+    if (builderMemo && builderMemo.sig === sig) return builderMemo.meta;
+    const meta = runtime.list().map(m => ({
+      widgetId: m.id, platform: platformOf(m), title: m.title,
+      entries: (m.modules || [])
+        .filter(e => e.functionName && !SKIP_ENTRY.test([e.id, e.title, e.functionName].join(' ')))
+        .map(e => ({
+          functionName: e.functionName, title: e.title || e.functionName,
+          params: (e.params || []).filter(pp => pp && pp.name && !/^(page|keyword)$/i.test(pp.name) && pp.type !== 'page')
+            .map(pp => {
+              const alias = builderAlias(m.id, e.functionName, pp.name);
+              const dyn = (pp.dynamicOptions && pp.dynamicOptions.functionName) ||
+                (typeof pp.enumOptions === 'string' ? pp.enumOptions : null) ||
+                (alias && alias.dynamic) || null;
+              const opts = Array.isArray(pp.enumOptions) ? pp.enumOptions
+                : Array.isArray(pp.options) ? pp.options : null;
+              return {
+                name: pp.name, title: pp.title || pp.name,
+                // 类型与 Rex 模块声明对齐：enumeration 就是选择框，
+                // input 别名枚举（围观/好看/抖音分类）同样升级为选择框
+                type: alias && (dyn || alias.options) ? 'enumeration' : (pp.type || 'input'),
+                value: pp.value ?? pp.default ?? '',
+                options: opts ? opts.filter(o => o && typeof o === 'object')
+                  .map(o => ({ title: String(o.title ?? o.name ?? o.label ?? o.value), value: o.value }))
+                  : (alias && alias.options ? alias.options
+                    : (alias && alias.prepend ? [alias.prepend] : null)),
+                dynamic: dyn || null,
+              };
+            }),
+        })),
+    })).filter(m => m.entries.length);
+    builderMemo = { sig, meta };
+    return meta;
+  }
   const enabledLibraries = () => candidateLibraries().filter(l => l.enabled);
   const libraryById = id => candidateLibraries().find(l => l.id === id);
 
   // ---------- 模块调用 ----------
+  const listCacheKey = (lib, page, extraParams = {}) => {
+    const srcFp = Array.isArray(lib.sources) && lib.sources.length
+      ? crypto.createHash('sha1').update(JSON.stringify([lib.sources, lib.sortMode])).digest('hex').slice(0, 10)
+      : '';
+    return 'list:' + lib.key + '|' + srcFp + '|' + page + '|' + JSON.stringify(extraParams);
+  };
   async function callList(lib, page, extraParams = {}, { force = false } = {}) {
-    const key = 'list:' + lib.key + '|' + page + '|' + JSON.stringify(extraParams);
+    const key = listCacheKey(lib, page, extraParams);
     return cache.fetch(key, 'list', listTtlOf(lib), async () => {
+      if (Array.isArray(lib.sources) && lib.sources.length && (lib.custom || lib.sources.length > 1 || lib._edited)) {
+        // 跨平台并集：各来源同页并发拉，条目标注来源平台；题材筛选参数
+        // 只对声明了该参数的来源生效，其余来源照常（自由组合不互相拖累）。
+        const perSource = await Promise.all(lib.sources.map(async src => {
+          const meta = runtime.get(src.widgetId);
+          const entry = meta && (meta.meta.modules || []).find(e => e.functionName === src.functionName);
+          const declared = new Set(((entry && entry.params) || []).map(pp => pp && pp.name));
+          const extra = Object.fromEntries(Object.entries(extraParams).filter(([k]) => declared.has(k)));
+          try {
+            const r = await runtime.invoke(src.widgetId, src.functionName,
+              { ...(src.params || {}), ...extra, page }, { timeoutMs: 60000 });
+            return (Array.isArray(r) ? r : []).map(it => ({ ...it, _widgetId: src.widgetId, _platform: src.platform }));
+          } catch { return []; }
+        }));
+        let merged;
+        if (lib.sortMode === 'concat') merged = perSource.flat();
+        else if (lib.sortMode === 'title') {
+          merged = perSource.flat().sort((a, b) =>
+            String(a.title || a.name || '').localeCompare(String(b.title || b.name || ''), 'zh'));
+        } else { // interleave 交错：各平台轮流出，避免一个平台刷屏
+          merged = [];
+          const max = Math.max(0, ...perSource.map(a => a.length));
+          for (let i = 0; i < max; i++) for (const a of perSource) if (a[i]) merged.push(a[i]);
+        }
+        const seen = new Set();
+        return merged.filter(it => {
+          const k = it._widgetId + '|' + (it.link || it.id);
+          if (seen.has(k)) return false;
+          seen.add(k); return true;
+        });
+      }
       const result = await runtime.invoke(lib.widgetId, lib.functionName,
         { ...(lib.params || {}), ...extraParams, page }, { timeoutMs: 60000 });
       return Array.isArray(result) ? result : [];
@@ -285,7 +482,7 @@ function createApp(opts = {}) {
     return (saved && saved.value) || [];
   }
   function libCoverTag(lib) {
-    return bookshelfTag(lib.name, lib.platform, coverUrlsOf(lib));
+    return bookshelfTag(lib.name, lib.platform, coverUrlsOf(lib), lib.nameEn || '');
   }
   function refreshLibCover(lib) {
     let hit = libCoverCache.get(lib.id);
@@ -323,18 +520,20 @@ function createApp(opts = {}) {
   }
   function registerSeries(lib, item) {
     const link = String(item.link || item.id);
-    const id = E.seriesId(lib.widgetId, link);
+    const widgetId = item._widgetId || lib.widgetId;
+    const platform = item._platform || lib.platform;
+    const id = E.seriesId(widgetId, link);
     const poster = E.posterOf(item);
     const fp = [item.title || item.name || '', poster].join('|');
     if (registeredSeries.get(id) !== fp) {
       registeredSeries.set(id, fp);
       store.putItem({
-        id, kind: 'series', widgetId: lib.widgetId, platform: lib.platform, link,
+        id, kind: 'series', widgetId, platform, link,
         title: item.title || item.name,
         meta: { poster, backdrop: E.backdropOf(item), item },
       });
     }
-    return { id, widgetId: lib.widgetId, platform: lib.platform, link, libraryId: lib.id };
+    return { id, widgetId, platform, link, libraryId: lib.id };
   }
   async function loadDetail(rec) {
     const d = await cache.fetch('detail:' + rec.id, 'detail', DETAIL_TTL, async () => {
@@ -1185,10 +1384,10 @@ function createApp(opts = {}) {
     const bucket = Math.min(640, bucketWidth(width, 800)); // 800 请求发 640，书架字仍清晰，体积省三成
     const urls = await libCoverUrls(lib);
     const key = 'shelf|' + format + '|' + bucket + '|' + lib.id + '|' +
-      bookshelfTag(lib.name, lib.platform, urls);
+      bookshelfTag(lib.name, lib.platform, urls, lib.nameEn || '');
     return imageStore.get(key, async () => {
       const posters = await fetchShelfPosters(urls);
-      const png = await shelfPng(lib.name, lib.platform, posters, { width: bucket });
+      const png = await shelfPng(lib.name, lib.platform, posters, { width: bucket, nameEn: lib.nameEn || '' });
       if (format === 'png') return { buf: png, ct: 'image/png' };
       const buf = await require('sharp')(png).jpeg({ quality: 80 }).toBuffer();
       return { buf, ct: 'image/jpeg' };
@@ -1256,7 +1455,8 @@ function createApp(opts = {}) {
     // 面板
     if (p === '/' || p === '/panel') {
       if (!panelPassword) return send(res, 200, '短剧假 Emby 运行中。', { 'content-type': 'text/plain; charset=utf-8' });
-      return send(res, 200, panelHtml(serverName), { 'content-type': 'text/html; charset=utf-8' });
+      // 长效 cookie 有效时服务端直接渲染后台，不闪登录页；失效才显示登录（自动填充）
+      return send(res, 200, panelHtml(serverName, panelAuthed(req)), { 'content-type': 'text/html; charset=utf-8' });
     }
     if (p === '/panel/api/login' && method === 'POST') {
       const body = await readBody(req);
@@ -1271,7 +1471,14 @@ function createApp(opts = {}) {
       loginFailures.delete(ip);
       const cookie = crypto.createHmac('sha256', secret).update('panel').digest('hex');
       const secure = ctx0.proto === 'https' ? '; Secure' : '';
-      return send(res, 200, { ok: true }, { 'set-cookie': 'sdf_panel=' + cookie + '; HttpOnly; Path=/; SameSite=Lax' + secure });
+      // 记住密码：勾选后 30 天长效 cookie 免登录；未勾选保持会话级 cookie
+      const maxAge = body.remember ? '; Max-Age=' + 30 * 24 * 3600 : '';
+      return send(res, 200, { ok: true }, { 'set-cookie': 'sdf_panel=' + cookie + '; HttpOnly; Path=/; SameSite=Lax' + maxAge + secure });
+    }
+    if (p === '/panel/api/logout' && method === 'POST') {
+      await readBody(req);
+      return send(res, 200, { ok: true },
+        { 'set-cookie': 'sdf_panel=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' });
     }
     if (p.startsWith('/panel/api/')) {
       if (!panelAuthed(req)) return send(res, 401, { error: '未登录面板' });
@@ -1286,9 +1493,10 @@ function createApp(opts = {}) {
             ...l,
             coverUrl: '/panel/api/libraries/' + l.id + '/cover',
             cacheTtlMinutes: Math.round(listTtlOf(l) / 60000),
-            cachedAt: (cache.peek('list:' + l.key + '|1|{}') || {}).updatedAt || null,
+            cachedAt: (cache.peek(listCacheKey(l, 1)) || {}).updatedAt || null,
           })),
           cache: cache.status(), warm: warmState, images: imageStore.stats,
+          builder: builderMeta(),
           preload: { enabled: preloadState.enabled, triggered: preloadState.triggered,
             hits: preloadState.hits, active: preloadState.active, last: preloadState.last },
         });
@@ -1336,10 +1544,162 @@ function createApp(opts = {}) {
       if (p === '/panel/api/libraries' && method === 'POST') {
         const body = await readBody(req);
         const overrides = store.configGet('libraryOverrides', {});
-        for (const l of body.libraries || []) overrides[l.key] = { enabled: !!l.enabled, name: l.name, sort: Number(l.sort) };
-        store.configSet('libraryOverrides', overrides); libsMemo = null;
+        const customs = customLibraries();
+        let customChanged = false;
+        for (const l of body.libraries || []) {
+          if (String(l.key || '').startsWith('custom:')) {
+            const c = customs.find(x => 'custom:' + x.id === l.key);
+            if (c) {
+              c.enabled = !!l.enabled;
+              if (l.name) c.name = String(l.name).trim() || c.name;
+              if (l.nameEn !== undefined) c.nameEn = String(l.nameEn || '').trim().slice(0, 60);
+              if (l.sort !== undefined) c.sort = Number(l.sort);
+              c.updatedAt = Date.now(); customChanged = true;
+            }
+            continue;
+          }
+          overrides[l.key] = { ...(overrides[l.key] || {}), enabled: !!l.enabled, name: l.name, nameEn: l.nameEn || '', sort: Number(l.sort) };
+        }
+        store.configSet('libraryOverrides', overrides);
+        if (customChanged) saveCustomLibraries(customs);
+        libsMemo = null;
         libCoverCache.clear(); // 库名变化后书架图重生成；列表数据缓存保留
         return send(res, 200, { ok: true });
+      }
+      // 参数组合建库：动态参数选项（Rex dynamicOptions）按需拉
+      if (p === '/panel/api/builder/options' && method === 'POST') {
+        const body = await readBody(req);
+        const meta = runtime.get(String(body.widgetId || ''));
+        // 同 functionName 多入口时按 entryTitle 对齐，避免动态选项串到别的入口
+        const sameFn = meta ? (meta.meta.modules || []).filter(e => e.functionName === body.functionName) : [];
+        const entry = sameFn.find(e => body.entryTitle && (e.title || e.functionName) === body.entryTitle) || sameFn[0];
+        const param = entry && (entry.params || []).find(pp => pp && pp.name === body.paramName);
+        const alias = builderAlias(String(body.widgetId || ''), body.functionName, body.paramName);
+        const dyn = (param && ((param.dynamicOptions && param.dynamicOptions.functionName) ||
+          (typeof param.enumOptions === 'string' ? param.enumOptions : null))) ||
+          (alias && alias.dynamic);
+        if (!dyn) return send(res, 200, { ok: true, options: [] });
+        const cacheKey = meta.id + '|' + dyn;
+        const cached = dynOptionsCache.get(cacheKey);
+        const withPrepend = options => (alias && alias.prepend &&
+          !options.some(o => String(o.value) === String(alias.prepend.value)))
+          ? [alias.prepend, ...options] : options;
+        const fetchOptions = async () => {
+          const r = await runtime.invoke(meta.id, dyn, {}, { timeoutMs: 30000 });
+          const arr = Array.isArray(r) ? r : (r && r.options) || [];
+          const options = arr.map(o => typeof o === 'string'
+            ? { title: o, value: o }
+            : { title: String(o.title ?? o.name ?? o.label ?? o.value ?? ''), value: o.value ?? o.id ?? o.title })
+            .filter(o => o.title && o.value !== undefined);
+          if (!options.length) throw new Error('动态选项为空');
+          dynOptionsCache.set(cacheKey, { at: Date.now(), options });
+          saveDynOptionsCache();
+          return options;
+        };
+        if (cached && cached.options && cached.options.length) {
+          // 有缓存（含落盘旧缓存）立即返回全部选项，过期则后台刷新，
+          // 下拉永不只剩静态兜底一项、也不等上游
+          if (Date.now() - cached.at >= DYN_OPTIONS_TTL) {
+            fetchOptions().catch(() => {});
+          }
+          return send(res, 200, { ok: true, options: withPrepend(cached.options), cached: true });
+        }
+        try {
+          const options = await fetchOptions();
+          return send(res, 200, { ok: true, options: withPrepend(options) });
+        } catch (e) {
+          return send(res, 200, { ok: false, options: [], error: e.message });
+        }
+      }
+      // 预置/候选库编辑筛选：覆盖来源组合，库 key/id 不变，进度收藏不受影响
+      if (p === '/panel/api/libraries/override' && method === 'POST') {
+        const body = await readBody(req);
+        const lib = candidateLibraries().find(l => l.key === body.key && !l.custom);
+        if (!lib) return send(res, 404, { error: '库不存在' });
+        let def;
+        try { def = sanitizeCustomLib(body, null); }
+        catch (e) { return send(res, 400, { error: e.message }); }
+        const overrides = store.configGet('libraryOverrides', {});
+        overrides[body.key] = {
+          ...(overrides[body.key] || {}),
+          enabled: lib.enabled, name: def.name, nameEn: def.nameEn,
+          sort: def.sort, sources: def.sources, sortMode: def.sortMode,
+        };
+        store.configSet('libraryOverrides', overrides); libsMemo = null;
+        libCoverCache.clear(); cache.invalidate('cover:' + lib.id);
+        return send(res, 200, { ok: true, id: lib.id });
+      }
+      // 参数组合预览：不落库，实拉第一页合并结果 + 书架封面效果
+      if (p === '/panel/api/libraries/preview' && method === 'POST') {
+        const body = await readBody(req);
+        let def;
+        try { def = sanitizeCustomLib(body, null); }
+        catch (e) { return send(res, 400, { error: e.message }); }
+        const lib = {
+          key: 'preview:' + crypto.createHash('sha1').update(JSON.stringify(def)).digest('hex').slice(0, 12),
+          custom: true, name: def.name, nameEn: def.nameEn,
+          widgetId: def.sources[0].widgetId,
+          platform: [...new Set(def.sources.map(x => x.platform))].join('·'),
+          functionName: def.sources[0].functionName, sources: def.sources,
+          sortMode: def.sortMode, enabled: true, sort: def.sort,
+        };
+        lib.id = E.libraryId(lib.key);
+        try {
+          const { total, items } = await listItems(lib, 0, 24, {}, { force: true });
+          const urls = [...new Set(items.map(it => E.posterOf(it)).filter(Boolean))].slice(0, 8);
+          const posters = await fetchShelfPosters(urls);
+          const png = await shelfPng(def.name, lib.platform, posters, { width: 960, nameEn: def.nameEn });
+          return send(res, 200, {
+            ok: true, name: def.name, nameEn: def.nameEn, total,
+            sources: def.sources.map(x => ({ platform: x.platform, entryTitle: x.entryTitle, params: x.params })),
+            items: items.map(it => ({
+              title: it.title || it.name || '', platform: it._platform || lib.platform,
+              poster: E.posterOf(it) || '',
+            })),
+            cover: 'data:image/png;base64,' + png.toString('base64'),
+          });
+        } catch (e) { return send(res, 400, { error: '预览失败：' + e.message }); }
+      }
+      // 自建库保存（新建/编辑）与删除
+      if (p === '/panel/api/libraries/custom' && method === 'POST') {
+        const body = await readBody(req);
+        const customs = customLibraries();
+        const existing = body.id ? customs.find(c => c.id === body.id) : null;
+        if (body.id && !existing) return send(res, 404, { error: '自建库不存在' });
+        let def;
+        try { def = sanitizeCustomLib(body, existing); }
+        catch (e) { return send(res, 400, { error: e.message }); }
+        if (existing) customs[customs.indexOf(existing)] = def; else customs.push(def);
+        saveCustomLibraries(customs);
+        libCoverCache.clear();
+        return send(res, 200, { ok: true, id: def.id });
+      }
+      const delCustom = /^\/panel\/api\/libraries\/custom\/([^/]+)$/.exec(p);
+      if (delCustom && method === 'DELETE') {
+        const customs = customLibraries().filter(c => c.id !== delCustom[1]);
+        saveCustomLibraries(customs);
+        libCoverCache.clear();
+        return send(res, 200, { ok: true });
+      }
+      // 删除任意库：自建库删配置；预置/候选入口库记入删除名单不再列出
+      // （组合建库入口候选不受影响）。账号/收藏/进度/条目不受影响。
+      if (p === '/panel/api/libraries/delete' && method === 'POST') {
+        const body = await readBody(req);
+        const key = String(body.key || '');
+        const lib = candidateLibraries().find(l => l.key === key);
+        if (!lib) return send(res, 404, { error: '库不存在' });
+        if (lib.custom) {
+          saveCustomLibraries(customLibraries().filter(c => c.id !== lib.customId));
+        } else {
+          const deleted = new Set(store.configGet('deletedLibraryKeys', []));
+          deleted.add(key);
+          store.configSet('deletedLibraryKeys', [...deleted]);
+          const overrides = store.configGet('libraryOverrides', {});
+          if (overrides[key]) { delete overrides[key]; store.configSet('libraryOverrides', overrides); }
+          libsMemo = null;
+        }
+        libCoverCache.clear();
+        return send(res, 200, { ok: true, name: lib.name });
       }
       if (p === '/panel/api/preload' && method === 'POST') {
         const body = await readBody(req);
@@ -1414,9 +1774,23 @@ function createApp(opts = {}) {
     if (p === '/Genres' || /^\/Users\/[^/]+\/Genres$/.test(p)) {
       const lib = libraryById(q.get('ParentId') || '');
       if (!lib) return send(res, 200, { Items: [], TotalRecordCount: 0 });
-      const meta = runtime.get(lib.widgetId);
-      const entry = (meta.meta.modules || []).find(e => e.functionName === lib.functionName);
-      let options = entry ? presets.genreOptionsOf(entry) : [];
+      let options = [];
+      if (Array.isArray(lib.sources) && (lib.custom || lib._edited)) {
+        const seenG = new Set();
+        for (const src of lib.sources) {
+          const m2 = runtime.get(src.widgetId);
+          const e2 = m2 && (m2.meta.modules || []).find(e => e.functionName === src.functionName);
+          for (const o of (e2 ? presets.genreOptionsOf(e2) : [])) {
+            if (o.dynamic) continue; // 跨平台动态题材不聚合，避免参数串台
+            const k = o.paramName + '|' + o.value;
+            if (!seenG.has(k)) { seenG.add(k); options.push(o); }
+          }
+        }
+      } else {
+        const meta = runtime.get(lib.widgetId);
+        const entry = (meta.meta.modules || []).find(e => e.functionName === lib.functionName);
+        options = entry ? presets.genreOptionsOf(entry) : [];
+      }
       const dyn = options.find(o => o.dynamic);
       if (dyn) {
         try {

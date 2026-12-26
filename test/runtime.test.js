@@ -304,3 +304,33 @@ test('loadFile loads a module from disk', async (t) => {
   const detail = await rt.invoke('fixture-widget', 'loadDetail', 'abc');
   assert.deepEqual(detail, { link: 'abc', type: 'string' });
 });
+
+test('invoke 上游失败自动重试：网络/5xx 重试，业务错误不重试', async (t) => {
+  const { isRetryableInvokeError } = require('../src/runtime');
+  assert.equal(isRetryableInvokeError(new Error('fetch failed')), true);
+  assert.equal(isRetryableInvokeError(new Error('HTTP 503: unavailable')), true);
+  assert.equal(isRetryableInvokeError(new Error('HTTP 404: not found')), false);
+  assert.equal(isRetryableInvokeError(new Error('抖音分类无效')), false);
+  assert.equal(isRetryableInvokeError(new Error('invoke loadList on widget x timed out after 60000ms')), false);
+
+  const rt = new WidgetRuntime({ dataDir: makeDataDir(t) });
+  const id = rt.loadSource(`
+    const WidgetMetadata = { id: 'retry-widget', title: 'Retry', version: '1.0.0',
+      modules: [{ title: 'List', functionName: 'loadList', params: [] }] };
+    let flakyCalls = 0, bizCalls = 0, downCalls = 0;
+    async function loadList() {
+      flakyCalls++;
+      if (flakyCalls < 3) throw new Error('fetch failed');
+      return [{ id: 'ok', calls: flakyCalls }];
+    }
+    async function loadDetail() { bizCalls++; throw new Error('分类无效'); }
+    async function search() { downCalls++; throw new Error('HTTP 502: bad gateway'); }
+    async function loadResource() { return { flakyCalls, bizCalls, downCalls }; }
+  `);
+  const items = await rt.invoke(id, 'loadList', {});
+  assert.deepEqual(items, [{ id: 'ok', calls: 3 }]);
+  await assert.rejects(rt.invoke(id, 'loadDetail', 'x'), /分类无效/);
+  await assert.rejects(rt.invoke(id, 'search', {}), /HTTP 502/);
+  const counts = await rt.invoke(id, 'loadResource', {});
+  assert.deepEqual(counts, { flakyCalls: 3, bizCalls: 1, downCalls: 3 });
+});

@@ -40,6 +40,26 @@ const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 // small helpers
 // ---------------------------------------------------------------------------
 
+// 可重试判定：网络层错误码、fetch 失败、HTTP 429/5xx、上游请求超时。
+// invoke 自身超时（模块卡死）与参数/业务错误不重试。
+const RETRYABLE_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENOTFOUND', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+function isRetryableInvokeError(err) {
+  if (!err) return false;
+  const msg = String(err.message || err);
+  if (/^invoke .* timed out after/.test(msg)) return false;
+  if (/invoke: (widget not found|function .* not found|invalid function name)/.test(msg)) return false;
+  if (err.code && RETRYABLE_CODES.has(String(err.code))) return true;
+  if (err.cause && err.cause.code && RETRYABLE_CODES.has(String(err.cause.code))) return true;
+  if (/\bHTTP (429|5\d\d)\b/.test(msg)) return true;
+  if (/\bHTTP 4\d\d\b/.test(msg)) return false;
+  return /fetch failed|socket hang up|network|timed out|timeout|请求失败|网络|超时|连接(失败|重置|中断|被拒绝)|上游.*(失败|不可用)|service unavailable|bad gateway|gateway time-?out/i.test(msg);
+}
+
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object') return false;
   // Cross-realm safe: objects created inside the vm have that realm's
@@ -295,7 +315,28 @@ class WidgetRuntime {
 
   // -- invocation ----------------------------------------------------------
 
-  async invoke(widgetId, functionName, params, { timeoutMs = 60000 } = {}) {
+  // 上游拉失败自动重试：列表/详情/解析/搜索/动态选项都经 invoke，中央层
+  // 统一覆盖。只重试可恢复的网络/上游错误（连接重置、DNS、HTTP 429/5xx、
+  // 上游超时），参数无效/函数不存在/4xx 不重试；最多 2 次重试，指数退避
+  // 600ms→1800ms 带抖动；单次尝试已耗时 >20s 不再重试，避免拖慢切集。
+  async invoke(widgetId, functionName, params, { timeoutMs = 60000, retries = 2 } = {}) {
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const started = Date.now();
+      try {
+        return await this._invokeOnce(widgetId, functionName, params, { timeoutMs });
+      } catch (err) {
+        lastErr = err;
+        const elapsed = Date.now() - started;
+        if (attempt >= retries || elapsed > 20000 || !isRetryableInvokeError(err)) throw err;
+        const backoff = 600 * Math.pow(3, attempt) + Math.random() * 300;
+        await new Promise(r => setTimeout(r, backoff));
+      }
+    }
+    throw lastErr;
+  }
+
+  async _invokeOnce(widgetId, functionName, params, { timeoutMs = 60000 } = {}) {
     const entry = this.widgets.get(widgetId);
     if (!entry) throw new Error(`invoke: widget not found: ${widgetId}`);
     if (typeof functionName !== 'string' || !IDENTIFIER_RE.test(functionName)) {
@@ -732,4 +773,4 @@ class WidgetRuntime {
   }
 }
 
-module.exports = { WidgetRuntime };
+module.exports = { WidgetRuntime, isRetryableInvokeError };

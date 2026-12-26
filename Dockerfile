@@ -7,6 +7,9 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY server.js ./
 COPY src ./src
+# 书架封面字体：中文站酷小薇体（OFL 子集）+ 英文 Overt
+COPY assets/fonts/ /usr/share/fonts/shortdrama/
+RUN fc-cache -f /usr/share/fonts/shortdrama
 COPY tools ./tools
 ENV NODE_ENV=production PORT=8096 HOST=0.0.0.0 DATA_DIR=/data
 VOLUME ["/data"]

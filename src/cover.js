@@ -13,7 +13,12 @@ const PALETTES = [
   ['#312e81', '#4f46e5'], ['#7f1d1d', '#dc2626'], ['#14532d', '#16a34a'],
   ['#164e63', '#0891b2'],
 ];
-const FONT = "'Noto Sans CJK SC','PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif";
+// 封面字体：中文站酷小薇体（ZCOOL XiaoWei，OFL 1.1，GB2312 子集，
+// assets/fonts/multi_1_zh.ttf + OFL-ZCOOLXiaoWei.txt）+ 英文 Overt（multi_1_en.ttf）
+// 2026-12-26 用户选定（文艺风）；只有 Regular 字重，子集外生僻字走 WenQuanYi 兜底
+const ZH_FONT = "'ZCOOL XiaoWei','站酷小薇体 常规','Noto Sans CJK SC','PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',serif";
+const EN_FONT = "'Overt','Noto Sans CJK SC','PingFang SC','Microsoft YaHei',sans-serif";
+const FONT = ZH_FONT;
 
 const esc = s => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -74,7 +79,7 @@ async function placeholderPng(title, subtitle = '') {
   const lineHeight = fontSize * 1.35;
   const startY = 450 - (lines.length - 1) * lineHeight / 2;
   const text = lines.map((l, i) =>
-    `<text x="300" y="${Math.round(startY + i * lineHeight)}" font-size="${fontSize}" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="${FONT}">${esc(l)}</text>`
+    `<text x="300" y="${Math.round(startY + i * lineHeight)}" font-size="${fontSize}" font-weight="400" fill="#ffffff" text-anchor="middle" font-family="${FONT}">${esc(l)}</text>`
   ).join('');
   const sub = subtitle
     ? `<text x="300" y="820" font-size="34" fill="rgba(255,255,255,0.85)" text-anchor="middle" font-family="${FONT}">${esc(subtitle)}</text>`
@@ -91,11 +96,11 @@ async function placeholderPng(title, subtitle = '') {
 }
 
 const placeholderTag = (title, subtitle = '') =>
-  'ph-png-' + crypto.createHash('sha1').update(String(title) + '|' + subtitle).digest('hex').slice(0, 12);
+  'ph-png-v3-' + crypto.createHash('sha1').update(String(title) + '|' + subtitle).digest('hex').slice(0, 12);
 
 // 书架库封面 PNG。posterBufs 为已抓取的海报原始字节（可含 HEIC，内部转码），
 // 坏图逐张跳过；不足五张时循环补位，无海报退渐变底+标题。
-async function shelfPng(name, platform = '', posterBufs = [], { width = 1920 } = {}) {
+async function shelfPng(name, platform = '', posterBufs = [], { width = 1920, nameEn = '' } = {}) {
   const title = String(name || '短剧').trim() || '短剧';
   const W = width, H = Math.round(width * 9 / 16);
   const scale = W / 1920;
@@ -171,7 +176,7 @@ async function shelfPng(name, platform = '', posterBufs = [], { width = 1920 } =
   const titleLen = [...title].length;
   const zhSize = Math.max(21, Math.floor(Math.min(H * 0.136, (W * 0.88) / Math.max(1, titleLen))));
   const enSize = Math.max(10, Math.floor(H * 0.051));
-  const enText = ((platform ? platform + ' · ' : '') + 'SHORT DRAMA').toUpperCase();
+  const enText = (String(nameEn || '').trim() || ((platform ? platform + ' · ' : '') + 'SHORT DRAMA')).toUpperCase();
   const gap = Math.max(18, Math.floor(H * 0.060));
   const blockH = zhSize + gap + enSize;
   const marginLeft = Math.floor(W * 0.042);
@@ -179,16 +184,16 @@ async function shelfPng(name, platform = '', posterBufs = [], { width = 1920 } =
   const zhY = marginTop + zhSize;
   const enY = zhY + gap + enSize;
   const titleSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">` +
-    `<text x="${marginLeft}" y="${zhY}" font-size="${zhSize}" font-weight="700" fill="#ffffff" font-family="${FONT}">${esc(title)}</text>` +
-    `<text x="${marginLeft}" y="${enY}" font-size="${enSize}" fill="#ffffff" letter-spacing="${Math.max(1, Math.round(4 * scale))}" font-family="${FONT}">${esc(enText)}</text></svg>`;
+    `<text x="${marginLeft}" y="${zhY}" font-size="${zhSize}" font-weight="400" fill="#ffffff" font-family="${ZH_FONT}">${esc(title)}</text>` +
+    `<text x="${marginLeft}" y="${enY}" font-size="${enSize}" fill="#ffffff" letter-spacing="${Math.max(1, Math.round(4 * scale))}" font-family="${EN_FONT}">${esc(enText)}</text></svg>`;
   composites.push({ input: Buffer.from(titleSvg), top: 0, left: 0 });
 
   return sharp(bg).composite(composites)
     .png({ palette: true, quality: 92, effort: 4 }).toBuffer();
 }
 
-const bookshelfTag = (name, platform = '', posterUrls = []) =>
-  'shelf-png-' + crypto.createHash('sha1')
-    .update(String(name) + '|' + platform + '|' + posterUrls.join(',')).digest('hex').slice(0, 12);
+const bookshelfTag = (name, platform = '', posterUrls = [], nameEn = '') =>
+  'shelf-png-v4-' + crypto.createHash('sha1')
+    .update(String(name) + '|' + platform + '|' + nameEn + '|' + posterUrls.join(',')).digest('hex').slice(0, 12);
 
 module.exports = { placeholderPng, placeholderTag, shelfPng, bookshelfTag, sniffImageType, normalizePoster };

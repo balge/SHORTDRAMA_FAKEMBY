@@ -59,14 +59,14 @@ test('首次拉包解密自检并加载模块', async () => {
 
 test('坏包自检失败保留旧版', async () => {
   const bad = fs.readFileSync(path.join(srcDir, 'fixture.js'), 'utf8')
-    .replace("return list.map(card);", "throw new Error('boom');");
+    .replace("return list.slice((page - 1) * 2, page * 2).map(card); // 每页 2 部，验媒体库翻页", "throw new Error('boom');");
   fs.writeFileSync(path.join(srcDir, 'fixture.js'), bad);
   build('2.0.0-bad');
   const r = await app.updater.checkAndUpdate();
   assert.ok(r.error, JSON.stringify(r));
   assert.equal(app.updater.status().version, '1.0.0');
   const list = await app.runtime.invoke('fixture.shortdrama', 'loadList', { page: 1 });
-  assert.ok(Array.isArray(list) && list.length >= 3, '旧版模块仍可用');
+  assert.ok(Array.isArray(list) && list.length >= 2, '旧版模块仍可用');
 });
 
 test('好包更新切换新版', async () => {
