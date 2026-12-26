@@ -1411,13 +1411,14 @@ function createApp(opts = {}) {
         try {
           const { items } = await listItems(lib, 0, 50);
           prewarmPosters(items.map(it => E.posterOf(it)));
-          for (const it of items.slice(0, 2)) {
+          // 前 6 部详情预热（红果冷 loadDetail 实测可达 17s），前 2 部再预解析播放
+          for (const [pos, it] of items.slice(0, 6).entries()) {
             const rec = registerSeries(lib, it);
             const hit = cache.peek('detail:' + rec.id);
             const detail = (!hit || !hit.fresh)
               ? await loadDetail(rec).catch(() => null) : hit.value;
             // 前排剧首集播放预解析+预下载，首页点进去直接秒开
-            const firstEp = detail && (detail.episodeItems || [])[0];
+            const firstEp = pos < 2 && detail && (detail.episodeItems || [])[0];
             if (firstEp) {
               const epItem = E.episodeItem(rec, detail, firstEp, 0, ctxFor(null));
               prefetchPlayable(rec,
