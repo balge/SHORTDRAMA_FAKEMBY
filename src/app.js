@@ -366,6 +366,24 @@ function createApp(opts = {}) {
   // （与 streamSources 有效期一致），并发合并；上游签名过期时解密拉取失败会
   // 主动失效重解析一次。
   const streamCache = new Map(); // epKey -> {at, streams} / {promise}
+  // 媒体元数据（宽高/码率/容器）落盘：预加载完成的集切过去时 PlaybackInfo
+  // 直接用它拼源（带 Size/Bitrate），播放器不用再探流，重启也不丢。
+  const mediaMetaFile = path.join(dataDir, 'media-meta.json');
+  const mediaMeta = new Map();
+  try {
+    for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(mediaMetaFile, 'utf8')))) {
+      mediaMeta.set(k, v);
+    }
+  } catch {}
+  function rememberMediaMeta(itemId, stream) {
+    if (!itemId || !stream) return;
+    const meta = { width: stream.width, height: stream.height,
+      bitrate: stream.bitrate, container: stream.container };
+    if (!meta.width && !meta.bitrate && !meta.container) return;
+    mediaMeta.set(itemId, meta);
+    while (mediaMeta.size > 500) mediaMeta.delete(mediaMeta.keys().next().value);
+    try { fs.writeFileSync(mediaMetaFile, JSON.stringify(Object.fromEntries(mediaMeta))); } catch {}
+  }
   const STREAM_CACHE_TTL = 10 * 60000;
   async function loadStreams(rec, epRec, force = false) {
     const cacheKey = (epRec && epRec.id) || (rec.id + ':' + ((epRec && epRec.epNumber) || 1));
@@ -375,6 +393,7 @@ function createApp(opts = {}) {
       if (Date.now() - hit.at < STREAM_CACHE_TTL) return hit.streams;
     }
     const promise = loadStreamsUncached(rec, epRec).then(streams => {
+      if (epRec && epRec.id && streams[0]) rememberMediaMeta(epRec.id, streams[0]);
       streamCache.set(cacheKey, { at: Date.now(), streams });
       if (streamCache.size > 200) streamCache.delete(streamCache.keys().next().value);
       return streams;
@@ -721,6 +740,10 @@ function createApp(opts = {}) {
   function prefetchPlayable(seriesRec, epRec, itemId, priority = false) {
     if (!seriesRec || !epRec || !itemId || prefetching.has(itemId)) return;
     if (cachedMediaFile(itemId)) return;
+    // 预加载下一集进行中时，预热类预取直接让路（下轮预热再补）：此前
+    // 全量预热 34 集预解析与预加载抢平台接口，预加载解析被拖到 60s+，
+    // 用户切集时下一集还没好，预加载等于没效果。
+    if (!priority && (preloadRunning || preloadQueue.length)) return;
     prefetching.add(itemId);
     const run = async () => {
       prefetchActive++;
@@ -732,14 +755,14 @@ function createApp(opts = {}) {
         prefetchActive--;
         prefetching.delete(itemId);
         const next = prefetchQueue.shift();
-        if (next) next();
+        if (next) next.run();
       }
     };
     // 用户路径预取（详情/选集/Resume）优先于全量预热排队，且可超额并发，
     // 否则预热的 34 个任务排在前面，用户点的剧等不到预取完成。
     if (prefetchActive < 2 || (priority && prefetchActive < 3)) run();
-    else if (priority) prefetchQueue.unshift(run);
-    else prefetchQueue.push(run);
+    else if (priority) prefetchQueue.unshift({ run, priority });
+    else prefetchQueue.push({ run, priority });
   }
   // 下一集预加载：当前集开始播放即后台预解析+预下载下一集（只 1 集），
   // 连播切集秒开。并发 1 路、下载限速让路当前播放（见 streamDecryptToFile
@@ -783,6 +806,10 @@ function createApp(opts = {}) {
     }
   }
   async function runPreloadNext(itemId) {
+    // 清掉排队中的预热类预取，解析通道全让给下一集
+    for (let i = prefetchQueue.length - 1; i >= 0; i--) {
+      if (!prefetchQueue[i].priority) prefetchQueue.splice(i, 1);
+    }
     const rec = store.getItem(itemId);
     if (!rec) return;
     let seriesRec, curIndex;
@@ -888,8 +915,16 @@ function createApp(opts = {}) {
       }
       status = 206;
     }
+    const st = fs.statSync(file);
+    const etag = '"' + size + '-' + Math.floor(st.mtimeMs) + '"';
+    if (!range && req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { etag, 'cache-control': 'private, max-age=86400' });
+      return res.end();
+    }
     const headers = { 'content-type': contentType, 'content-length': end - start + 1,
-      'accept-ranges': 'bytes', 'cache-control': 'no-store' };
+      'accept-ranges': 'bytes', etag,
+      // 同一集明文内容不变，允许客户端缓存探流结果，切集少重复拉
+      'cache-control': 'private, max-age=86400' };
     if (status === 206) headers['content-range'] = 'bytes ' + start + '-' + end + '/' + size;
     res.writeHead(status, headers);
     if (req.method === 'HEAD') return res.end();
@@ -984,6 +1019,7 @@ function createApp(opts = {}) {
         outHeaders.vary = 'accept-encoding';
       }
     }
+    outHeaders['content-length'] = Buffer.byteLength(data);
     res.writeHead(code, outHeaders);
     res.end(data);
   }
@@ -1612,9 +1648,24 @@ function createApp(opts = {}) {
       if (method === 'POST') await readBody(req);
       notePreloadHit(m[1]);
       promoteMediaJob(m[1]); // 本集若在后台预加载中，转前台全速
-      preloadNextEpisode(m[1]); // 兜底触发：不发 Sessions/Playing 的客户端也预加载下一集
+      // 预加载触发延到响应后：触发链要查详情/排队，不该挡切集响应
+      setImmediate(() => preloadNextEpisode(m[1]));
       const rec = store.getItem(m[1]);
       if (!rec) return send(res, 404, { error: 'not found' });
+      // 明文已缓存（预加载命中）：零解析直接回源，带 Size/宽高/码率，
+      // 播放器不用探流。此前缓存命中也启动 loadResource 解析抢通道。
+      const cachedFile = cachedMediaFile(m[1]);
+      if (cachedFile) {
+        const meta = mediaMeta.get(m[1]) || {};
+        const ms = E.mediaSource(m[1], { name: '在线播放', url: 'x.mp4',
+          container: meta.container || 'mp4', width: meta.width,
+          height: meta.height, bitrate: meta.bitrate,
+          size: fs.statSync(cachedFile).size }, 0, ctx);
+        return send(res, 200, {
+          MediaSources: [ms],
+          PlaySessionId: crypto.randomUUID().replace(/-/g, ''),
+        });
+      }
       const { seriesRec, epRec } = await resolvePlayable(rec);
       // 冷解析可达 30s+。容器已知（或明文已缓存）时零等待返回合成源，
       // stream 端点等同一解析任务并流式下发；此前等 2.5s 本身就是起播
@@ -1629,8 +1680,12 @@ function createApp(opts = {}) {
       if (!streams || !streams.length) {
         prefetchPlayable(seriesRec, epRec, m[1], true);
         const container = containerByWidget.get(seriesRec.widgetId) || 'mp4';
+        const job = mediaJobs.get(mediaFileOf(m[1]));
+        const meta = mediaMeta.get(m[1]) || {};
         const ms = E.mediaSource(m[1],
-          { name: '在线播放', url: 'x.' + container, container }, 0, ctx);
+          { name: '在线播放', url: 'x.' + container, container,
+            width: meta.width, height: meta.height, bitrate: meta.bitrate,
+            size: (job && job.total) || undefined }, 0, ctx);
         return send(res, 200, {
           MediaSources: [ms],
           PlaySessionId: crypto.randomUUID().replace(/-/g, ''),
@@ -1652,7 +1707,7 @@ function createApp(opts = {}) {
     if ((m = /^\/Videos\/([^/]+)\/(stream|master\.m3u8|original\.m3u8)$/.exec(p))) {
       notePreloadHit(m[1]);
       promoteMediaJob(m[1]);
-      preloadNextEpisode(m[1]);
+      setImmediate(() => preloadNextEpisode(m[1]));
       activeStreams++;
       res.on('close', () => { activeStreams = Math.max(0, activeStreams - 1); });
       const rec = store.getItem(m[1]);
@@ -1806,7 +1861,7 @@ function createApp(opts = {}) {
     const first = (detail.episodeItems || [])[0];
     if (first) {
       const item = E.episodeItem(rec, detail, first, 0, ctxFor(null));
-      return { seriesRec: rec, epRec: { epLink: item._ep.epLink, epNumber: item._ep.epNumber } };
+      return { seriesRec: rec, epRec: { id: item._ep.id, epLink: item._ep.epLink, epNumber: item._ep.epNumber } };
     }
     return { seriesRec: rec, epRec: null };
   }
