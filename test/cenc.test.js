@@ -4,7 +4,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 const crypto = require('crypto');
-const { parseSampleAesPlaylist, decryptCencMp4 } = require('../src/cenc');
+const { parseSampleAesPlaylist, decryptCencMp4, parseCencPlan, decryptSample, planRange } = require('../src/cenc');
 
 function box(type, ...parts) {
   const body = Buffer.concat(parts.map(p => (Buffer.isBuffer(p) ? p : Buffer.from(p))));
@@ -90,4 +90,40 @@ test('decryptCencMp4 原地解密样本并恢复明文盒结构', () => {
 test('decryptCencMp4 非加密文件抛错（调用方回退播放列表）', () => {
   const plain = box('ftyp', Buffer.from('isom'), u32(0), Buffer.from('isom'));
   assert.throws(() => decryptCencMp4(Buffer.concat([plain, box('moov')]), crypto.randomBytes(16)));
+});
+
+test('parseCencPlan 头部未齐返回 null，moov 到齐即可流式解密样本', () => {
+  const key = crypto.randomBytes(16);
+  const { buf, plainMdat, mdatBodyOffset } = buildEncryptedMp4(key);
+  // 只给 ftyp+pssh 一截：moov 未齐
+  assert.equal(parseCencPlan(buf.subarray(0, 40), key), null);
+  // 给到 moov 末尾（mdat 样本未下载）也能出计划
+  const plan = parseCencPlan(buf.subarray(0, mdatBodyOffset - 8), key);
+  assert.ok(plan && plan.samples.length === 2);
+  // 模拟流式：样本字节后到，逐样本解密结果与整文件解密一致
+  const work = Buffer.from(buf);
+  for (const patch of plan.patches) patch.bytes.copy(work, patch.off);
+  for (const sample of plan.samples) decryptSample(work, 0, sample, key);
+  assert.deepEqual(work.subarray(mdatBodyOffset, mdatBodyOffset + plainMdat.length), plainMdat);
+});
+
+test('planRange 对齐样本边界，Range 落样本中间也能解密切片', () => {
+  const key = crypto.randomBytes(16);
+  const { buf, plainMdat, mdatBodyOffset } = buildEncryptedMp4(key);
+  const plan = parseCencPlan(buf, key);
+  // 请求落在第一个样本中间到第二个样本中间
+  const start = mdatBodyOffset + 50;
+  const end = mdatBodyOffset + plainMdat.length - 20;
+  const { downloadStart, downloadEnd, samples } = planRange(plan, start, end);
+  assert.equal(downloadStart, mdatBodyOffset, '下载起点应对齐到样本头');
+  assert.equal(downloadEnd, mdatBodyOffset + plainMdat.length - 1, '下载终点应对齐到样本尾');
+  assert.equal(samples.length, 2);
+  const slice = Buffer.from(buf.subarray(downloadStart, downloadEnd + 1));
+  for (const sample of samples) decryptSample(slice, downloadStart, sample, key);
+  assert.deepEqual(slice.subarray(start - downloadStart, end - downloadStart + 1),
+    plainMdat.subarray(start - mdatBodyOffset, end - mdatBodyOffset + 1));
+  // 不重叠样本的区间不扩
+  const head = planRange(plan, 0, 10);
+  assert.equal(head.downloadStart, 0); assert.equal(head.downloadEnd, 10);
+  assert.equal(head.samples.length, 0);
 });

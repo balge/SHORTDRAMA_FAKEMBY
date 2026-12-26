@@ -51,16 +51,38 @@ function boxes(buf, start, end) {
 const find = (list, type) => list.find(b => b.type === type);
 const rename = (buf, box, type) => buf.write(type, box.start + 4, 'latin1');
 
-// 原地解密 CENC MP4（buf 会被修改并返回）。不支持的结构抛错，调用方回退原播放列表。
-function decryptCencMp4(buf, key) {
+// 解析解密计划：盒改名补丁 + 样本加密段（偏移/IV/子样本段）。
+// buf 只需包含完整 moov（流式下载时头部先到即可解析），样本字节可尚未下载。
+// moov 未完整到达返回 null；结构不支持抛错。
+function parseCencPlan(buf, key) {
   if (!Buffer.isBuffer(buf) || buf.length < 16 || !key || key.length !== 16) {
     throw new Error('cenc: bad input');
   }
-  const top = boxes(buf, 0, buf.length);
+  // 顶层盒扫描容忍末尾盒未下载完（只读声明大小）
+  const top = [];
+  let pos = 0;
+  while (pos + 8 <= buf.length) {
+    let size = buf.readUInt32BE(pos);
+    const type = buf.toString('latin1', pos + 4, pos + 8);
+    let hdr = 8;
+    if (size === 1) { if (pos + 16 > buf.length) break; size = Number(buf.readBigUInt64BE(pos + 8)); hdr = 16; }
+    else if (size === 0) size = Infinity;
+    if (size < hdr) break;
+    top.push({ type, start: pos, size, body: pos + hdr, end: pos + size });
+    if (pos + size > buf.length) break;
+    pos += size;
+  }
   const moov = find(top, 'moov');
-  if (!moov) throw new Error('cenc: no moov');
-  for (const b of top) if (b.type === 'pssh') rename(buf, b, 'free');
-  let decrypted = 0;
+  if (!moov) {
+    // moov 还没出现且已下载部分不含它：头部未齐
+    if (top.length && top[top.length - 1].end > buf.length) return null;
+    throw new Error('cenc: no moov');
+  }
+  if (moov.end > buf.length) return null; // moov 未下载完
+  const patches = [];
+  const patchRename = box => patches.push({ off: box.start + 4, bytes: Buffer.from('free', 'latin1') });
+  for (const b of top) if (b.type === 'pssh') patchRename(b);
+  const samples = [];
   let tracks = 0;
   for (const trak of boxes(buf, moov.body, moov.end).filter(b => b.type === 'trak')) {
     const mdia = find(boxes(buf, trak.body, trak.end), 'mdia');
@@ -73,7 +95,6 @@ function decryptCencMp4(buf, key) {
     if (!entry || (entry.type !== 'encv' && entry.type !== 'enca')) continue;
     tracks++;
     const isVideo = entry.type === 'encv';
-    // VisualSampleEntry 固定字段 78 字节、AudioSampleEntry 28 字节后是子盒
     const extras = boxes(buf, entry.body + (isVideo ? 78 : 28), entry.end);
     const sinf = find(extras, 'sinf');
     let ivSize = 8;
@@ -88,10 +109,10 @@ function decryptCencMp4(buf, key) {
       }
       const schi = find(sb, 'schi');
       const tenc = schi && find(boxes(buf, schi.body, schi.end), 'tenc');
-      if (tenc) ivSize = buf[tenc.body + 7]; // vf(4)+reserved(1)+isProtected(1)+IVsize(1)
-      rename(buf, sinf, 'free');
+      if (tenc) ivSize = buf[tenc.body + 7];
+      patchRename(sinf);
     }
-    rename(buf, entry, orig);
+    patches.push({ off: entry.start + 4, bytes: Buffer.from(orig, 'latin1') });
     const stsz = find(st, 'stsz');
     const sampleSize = buf.readUInt32BE(stsz.body + 4);
     const count = buf.readUInt32BE(stsz.body + 8);
@@ -118,7 +139,7 @@ function decryptCencMp4(buf, key) {
       let per = sc.length ? sc[0].per : 0;
       for (const e of sc) if (c + 1 >= e.first) per = e.per;
       let off = chunkOffsets[c];
-      for (let s = 0; s < per && idx < count; s++) {
+      for (let sIdx = 0; sIdx < per && idx < count; sIdx++) {
         sampleOffsets.push(off);
         off += sizes[idx];
         idx++;
@@ -128,50 +149,82 @@ function decryptCencMp4(buf, key) {
     if (senc) {
       const flags = buf.readUInt32BE(senc.body) & 0xffffff;
       const scount = buf.readUInt32BE(senc.body + 4);
-      let p = senc.body + 8;
+      let pp = senc.body + 8;
       for (let i = 0; i < scount && i < count; i++) {
         const iv = Buffer.alloc(16);
-        buf.copy(iv, 0, p, p + ivSize);
-        p += ivSize;
+        buf.copy(iv, 0, pp, pp + ivSize);
+        pp += ivSize;
         let subs = null;
         if (flags & 2) {
-          const n = buf.readUInt16BE(p);
-          p += 2;
+          const n = buf.readUInt16BE(pp);
+          pp += 2;
           subs = [];
           for (let j = 0; j < n; j++) {
-            subs.push({ clear: buf.readUInt16BE(p), enc: buf.readUInt32BE(p + 2) });
-            p += 6;
+            subs.push({ clear: buf.readUInt16BE(pp), enc: buf.readUInt32BE(pp + 2) });
+            pp += 6;
           }
         }
         const off = sampleOffsets[i];
         const size = sizes[i];
-        if (off == null || off + size > buf.length) throw new Error('cenc: sample out of range');
+        if (off == null) throw new Error('cenc: sample out of range');
         const ranges = [];
-        let pos = 0;
+        let rel = 0;
         if (subs) {
-          for (const s of subs) { pos += s.clear; if (s.enc) ranges.push([pos, s.enc]); pos += s.enc; }
+          for (const sub of subs) { rel += sub.clear; if (sub.enc) ranges.push([rel, sub.enc]); rel += sub.enc; }
         } else ranges.push([0, size]);
-        const encLen = ranges.reduce((a, r) => a + r[1], 0);
-        if (encLen) {
-          // CENC: 加密段拼成连续 CTR 流（明文段不消耗 keystream）
-          const encBuf = Buffer.alloc(encLen);
-          let q = 0;
-          for (const [o, l] of ranges) { buf.copy(encBuf, q, off + o, off + o + l); q += l; }
-          const dec = crypto.createDecipheriv('aes-128-ctr', key, iv);
-          const out = Buffer.concat([dec.update(encBuf), dec.final()]);
-          q = 0;
-          for (const [o, l] of ranges) { out.copy(buf, off + o, q, q + l); q += l; }
-          decrypted++;
-        }
+        if (ranges.some(r => r[1] > 0)) samples.push({ off, size, iv, ranges });
       }
-      rename(buf, senc, 'free');
+      patchRename(senc);
     }
     for (const t of ['saiz', 'saio']) {
-      for (const b of st.filter(x => x.type === t)) rename(buf, b, 'free');
+      for (const b of st.filter(x => x.type === t)) patchRename(b);
     }
   }
-  if (!tracks || !decrypted) throw new Error('cenc: no encrypted samples');
+  if (!tracks || !samples.length) throw new Error('cenc: no encrypted samples');
+  samples.sort((a, b) => a.off - b.off);
+  return { patches, samples, moovEnd: moov.end };
+}
+
+// 按计划解密一个样本（buf 为包含该样本的缓冲区，base 为 buf[0] 的文件偏移）
+function decryptSample(buf, base, sample, key) {
+  const encLen = sample.ranges.reduce((a, r) => a + r[1], 0);
+  if (!encLen) return;
+  const encBuf = Buffer.alloc(encLen);
+  let q = 0;
+  for (const [o, l] of sample.ranges) { buf.copy(encBuf, q, sample.off + o - base, sample.off + o - base + l); q += l; }
+  const dec = crypto.createDecipheriv('aes-128-ctr', key, sample.iv);
+  const out = Buffer.concat([dec.update(encBuf), dec.final()]);
+  q = 0;
+  for (const [o, l] of sample.ranges) { out.copy(buf, sample.off + o - base, q, q + l); q += l; }
+}
+
+// 原地解密 CENC MP4（buf 会被修改并返回）。不支持的结构抛错，调用方回退原播放列表。
+function decryptCencMp4(buf, key) {
+  const plan = parseCencPlan(buf, key);
+  if (!plan) throw new Error('cenc: no moov');
+  for (const patch of plan.patches) patch.bytes.copy(buf, patch.off);
+  for (const sample of plan.samples) {
+    if (sample.off + sample.size > buf.length) throw new Error('cenc: sample out of range');
+    decryptSample(buf, 0, sample, key);
+  }
   return buf;
 }
 
-module.exports = { parseSampleAesPlaylist, decryptCencMp4 };
+// Range 解密对齐：客户端 Range 落在样本中间时，下载区间须扩到样本边界
+// （CTR 按样本/子样本解密，半个样本解不了），解密后再切回请求区间。
+function planRange(plan, start, end) {
+  let downloadStart = start;
+  let downloadEnd = end;
+  const samples = [];
+  for (const sample of plan.samples) {
+    const sEnd = sample.off + sample.size - 1;
+    if (sEnd < start) continue;
+    if (sample.off > end) break;
+    samples.push(sample);
+    downloadStart = Math.min(downloadStart, sample.off);
+    downloadEnd = Math.max(downloadEnd, sEnd);
+  }
+  return { downloadStart, downloadEnd, samples };
+}
+
+module.exports = { parseSampleAesPlaylist, decryptCencMp4, parseCencPlan, decryptSample, planRange };

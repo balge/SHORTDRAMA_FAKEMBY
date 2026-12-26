@@ -128,7 +128,7 @@ test('冷解析慢时 PlaybackInfo 快速返回合成源，stream 等同一任�
   const info = await req('/Items/' + ep.Id + '/PlaybackInfo', { method: 'POST', body: '{}' });
   const ms = Date.now() - t0;
   assert.equal(info.status, 200);
-  assert.ok(ms < 3500, 'PlaybackInfo 不应等冷解析完成，实际 ' + ms + 'ms');
+  assert.ok(ms < 1000, '容器已知时 PlaybackInfo 应零等待合成源，实际 ' + ms + 'ms');
   assert.ok(info.body.MediaSources[0].DirectStreamUrl.includes('/stream'));
   const r = await fetch(info.body.MediaSources[0].DirectStreamUrl, { redirect: 'manual' });
   assert.equal(r.status, 302, 'stream 应等解析完成并跳转真实地址');
