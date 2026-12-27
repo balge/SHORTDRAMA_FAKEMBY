@@ -613,6 +613,7 @@ class WidgetRuntime {
     }
 
     const allowRedirect = allow_redirects !== undefined ? allow_redirects : allowRedirects;
+    const httpT0 = Date.now();
     let response;
     try {
       response = await fetch(target, {
@@ -631,6 +632,8 @@ class WidgetRuntime {
       throw err;
     }
 
+    const httpMs = Date.now() - httpT0;
+    if (httpMs > 2000) console.log('[http-slow]', verb, target.host + target.pathname, response.status, httpMs + 'ms');
     const responseHeaders = {};
     response.headers.forEach((value, key) => {
       responseHeaders[key.toLowerCase()] = value;

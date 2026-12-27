@@ -12,6 +12,7 @@ const E = require('./emby');
 const { panelHtml } = require('./panel');
 const { placeholderPng, placeholderTag, shelfPng, bookshelfTag, sniffImageType, normalizePoster } = require('./cover');
 const zlib = require('zlib');
+const { Transform } = require('stream');
 const { BundleUpdater } = require('./bundle-updater');
 const { sortStreams } = require('./quality');
 const { DataCache } = require('./cache');
@@ -59,8 +60,8 @@ function createApp(opts = {}) {
   // 预加载限速：当前集播放码率约 0.25MB/s，800KB/s 上限让 13.5MB 的
   // 下一集下了 32.7s（2026-12-26 真机），用户切集时还没下完等于没预加载。
   // 提到 8MB/s 一集约 2s 下完，仍远低于家庭宽带、不抢播放。
-  const PRELOAD_CAP_ACTIVE = 8 * 1024 * 1024;
-  const PRELOAD_CAP_IDLE = 16 * 1024 * 1024;
+  const PRELOAD_CAP_ACTIVE = 32 * 1024 * 1024;
+  const PRELOAD_CAP_IDLE = 64 * 1024 * 1024;
   const SEGMENT_TTL = 30 * 60000;
   function pruneSegments() {
     const now = Date.now();
@@ -740,12 +741,50 @@ function createApp(opts = {}) {
     job.promise.finally(() => { if (mediaJobs.get(file) === job) mediaJobs.delete(file); });
     return job;
   }
+
+  // 媒体下载分片并行：红果 CDN 单连接常只有几百 KB/s（2026-12-27 实测
+  // 7.5MB 一集预加载 32.6s），4 路 Range 并行按序交付给解密流水线。
+  // 上游不支持 Range（回 200）时退回单连接流式。
+  async function* mediaChunks(job, source) {
+    const CHUNK = 1024 * 1024, WORKERS = 4;
+    const headers = { ...(source.headers || {}) };
+    const first = await fetch(source.cenc.mediaUrl, {
+      headers: { ...headers, range: 'bytes=0-' + (CHUNK - 1) },
+      signal: AbortSignal.timeout(180000) });
+    if (first.status === 200) {
+      if (!first.body) throw new Error('upstream no body');
+      job.total = Number(first.headers.get('content-length') || 0);
+      yield* first.body;
+      return;
+    }
+    if (first.status !== 206) throw new Error('upstream ' + first.status);
+    const m = /bytes 0-(\d+)\/(\d+)/.exec(first.headers.get('content-range') || '');
+    if (!m) throw new Error('upstream bad content-range');
+    job.total = Number(m[2]);
+    const n = Math.ceil(job.total / CHUNK);
+    const fetchRange = async (i) => {
+      const start = i * CHUNK, end = Math.min(job.total, start + CHUNK) - 1;
+      const r = await fetch(source.cenc.mediaUrl, {
+        headers: { ...headers, range: 'bytes=' + start + '-' + end },
+        signal: AbortSignal.timeout(180000) });
+      if (r.status !== 206) throw new Error('upstream range ' + r.status);
+      return Buffer.from(await r.arrayBuffer());
+    };
+    const pending = new Map();
+    pending.set(0, first.arrayBuffer().then(b => Buffer.from(b)));
+    let launched = 1;
+    for (let i = 0; i < n; i++) {
+      while (launched < n && launched < i + WORKERS) {
+        pending.set(launched, fetchRange(launched));
+        launched++;
+      }
+      const buf = await pending.get(i);
+      pending.delete(i);
+      yield buf;
+    }
+  }
   async function streamDecryptToFile(job, source) {
     const cenc = source.cenc;
-    const r = await fetch(cenc.mediaUrl, { headers: source.headers || {},
-      signal: AbortSignal.timeout(180000) });
-    if (!r.ok || !r.body) throw new Error('upstream ' + r.status);
-    job.total = Number(r.headers.get('content-length') || 0);
     fs.mkdirSync(mediaCacheDir, { recursive: true });
     const out = fs.createWriteStream(job.tmp);
     let pending = Buffer.alloc(0); // 已下载未刷盘（起点 = job.flushed）
@@ -762,7 +801,7 @@ function createApp(opts = {}) {
     const paceStart = Date.now();
     let paceBytes = 0;
     try {
-      for await (const chunk of r.body) {
+      for await (const chunk of mediaChunks(job, source)) {
         // 后台预加载限速让路：当前集在播时 8MB/s，空闲 16MB/s，
         // 一集 13–27MB 几秒下完，不抢播放带宽（播放只需约 0.25MB/s）。
         if (job.background) {
@@ -1022,15 +1061,23 @@ function createApp(opts = {}) {
     if (!seriesRec) return;
     const detail = await loadDetail(seriesRec).catch(() => null);
     const eps = (detail && detail.episodeItems) || [];
-    const nextEp = eps[curIndex + 1]; // episodeItems 平铺含各季，季末自然跨季首集
-    if (!nextEp) return;
-    const epItem = E.episodeItem(seriesRec, detail, nextEp, curIndex + 1, ctxFor(null));
+    // 流水线预加载往后 2 集：单集解析要 6-14 秒（模块串行多请求），
+    // 只备 1 集时用户连跳/快进切集仍要等解析；下载只要约 0.5 秒，
+    // 多备一集成本低（2026-12-27 用户报预加载慢后定）。
+    for (let ahead = 1; ahead <= 2; ahead++) {
+      const nextEp = eps[curIndex + ahead]; // episodeItems 平铺含各季，季末自然跨季首集
+      if (!nextEp) return;
+      await preloadOneEpisode(seriesRec, detail, nextEp, curIndex, ahead);
+    }
+  }
+  async function preloadOneEpisode(seriesRec, detail, nextEp, curIndex, ahead) {
+    const epItem = E.episodeItem(seriesRec, detail, nextEp, curIndex + ahead, ctxFor(null));
     const nextId = epItem._ep.id;
     const epRec = { id: nextId, epLink: epItem._ep.epLink, epNumber: epItem._ep.epNumber };
     const label = {
       seriesTitle: seriesRec.title || detail.title || '',
       platform: seriesRec.platform || '',
-      fromEp: curIndex + 1, toEp: curIndex + 2,
+      fromEp: curIndex + 1, toEp: curIndex + ahead + 1,
       season: epItem._ep.season || 1,
     };
     if (preloadQueued.has(nextId) || prefetching.has(nextId)) return;
@@ -1040,12 +1087,12 @@ function createApp(opts = {}) {
       return;
     }
     preloadQueued.add(nextId);
-    prewarmPosters([E.posterOf(nextEp) || E.posterOf(detail)]);
     preloadState.triggered++;
     preloadState.active = { ...label, at: Date.now() };
     const t0 = Date.now();
     try {
       const streams = await loadStreams(seriesRec, epRec);
+      const resolveMs = Date.now() - t0;
       const cencStream = streams.find(s => s.cenc);
       if (cencStream) {
         await decryptedMediaFile(nextId, cencStream, seriesRec, epRec, { background: true });
@@ -1055,7 +1102,7 @@ function createApp(opts = {}) {
         if (s0) await preloadHlsHead(nextId, s0).catch(() => {});
       }
       preloadedIds.add(nextId);
-      recordPreload({ ...label, status: '完成', ms: Date.now() - t0 });
+      recordPreload({ ...label, status: '完成', ms: Date.now() - t0, resolveMs });
     } catch (e) {
       recordPreload({ ...label, status: '失败', ms: Date.now() - t0 });
     } finally {
@@ -1103,6 +1150,21 @@ function createApp(opts = {}) {
     containerByWidget.set(widgetId, container);
     try { fs.writeFileSync(containerFile, JSON.stringify(Object.fromEntries(containerByWidget))); } catch {}
   }
+  // stream 下发限速让路：客户端整集下载与 API 请求挤同一条 frp 隧道
+  // （tcpMux 单 TCP），不限速时列表/PlaybackInfo 全堵在视频后面，
+  // 切集要等十几秒。播放码率约 56KB/s，1.5MB/s 是 25 倍余量。
+  const STREAM_PACE_BPS = 1536 * 1024;
+  function paceStream() {
+    let sent = 0; const t0 = Date.now();
+    return new Transform({
+      transform(chunk, enc, cb) {
+        sent += chunk.length;
+        const wait = sent / STREAM_PACE_BPS * 1000 - (Date.now() - t0);
+        if (wait > 0) setTimeout(() => cb(null, chunk), Math.min(wait, 1000));
+        else cb(null, chunk);
+      },
+    });
+  }
   function serveFileRange(req, res, file, contentType) {
     const size = fs.statSync(file).size;
     const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
@@ -1115,6 +1177,11 @@ function createApp(opts = {}) {
         return res.end();
       }
       status = 206;
+      // 分段回 Range 逼播放器续拉，API 请求能插队，不被整集下载
+      // 堵在隧道里。首段（start=0）只回 200KB 够起播，后续每段 2MB。
+      // Content-Range 带总长，播放器知道没完。
+      const cap = start === 0 ? 200 * 1024 : 2 * 1024 * 1024;
+      end = Math.min(end, start + cap - 1);
     }
     const st = fs.statSync(file);
     const etag = '"' + size + '-' + Math.floor(st.mtimeMs) + '"';
@@ -1129,7 +1196,7 @@ function createApp(opts = {}) {
     if (status === 206) headers['content-range'] = 'bytes ' + start + '-' + end + '/' + size;
     res.writeHead(status, headers);
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file, { start, end }).pipe(res);
+    fs.createReadStream(file, { start, end, highWaterMark: 256 * 1024 }).pipe(res);
   }
   async function aggregateSearch(keyword) {
     const merged = await cache.fetch('search:' + keyword.trim().toLowerCase(), 'search', SEARCH_TTL,
@@ -1813,6 +1880,11 @@ function createApp(opts = {}) {
       return send(res, 200, { Items: items, TotalRecordCount: items.length });
     }
 
+    if (p === '/Items/Counts') {
+      return send(res, 200, { MovieCount: 0, SeriesCount: 0, EpisodeCount: 0,
+        ArtistCount: 0, ProgramCount: 0, TrailerCount: 0, SongCount: 0,
+        AlbumCount: 0, MusicVideoCount: 0, BoxSetCount: 0, BookCount: 0, ItemCount: 0 });
+    }
     // Items 列表 / 搜索 / Latest / Resume
     if ((m = /^\/Users\/([^/]+)\/Items(?:\/(Latest|Resume))?$/.exec(p)) || p === '/Items') {
       const sub = m && m[2];
@@ -1827,7 +1899,10 @@ function createApp(opts = {}) {
         for (const r of rows) {
           const rec = store.getItem(r.itemId);
           if (!rec) continue;
-          const seriesKey = rec.kind === 'episode' ? rec.parentId : rec.id;
+          // 同一部剧可能有多个条目（搜索卡/库卡 link 不同），按剧名+平台去重，
+          // 否则续播重复、客户端 NextUp 也跟着刷两遍
+          const seriesRec = rec.kind === 'episode' ? store.getItem(rec.parentId) : rec;
+          const seriesKey = seriesRec ? (seriesRec.platform || '') + '|' + (seriesRec.title || seriesRec.id) : rec.id;
           if (seenSeries.has(seriesKey)) continue;
           seenSeries.add(seriesKey); recs.push(rec);
         }
