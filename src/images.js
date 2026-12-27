@@ -21,9 +21,9 @@ class ImageStore {
   constructor(dir, opts = {}) {
     this.dir = dir;
     this.ttlMs = opts.ttlMs || 7 * 24 * 3600000;
-    this.maxBytes = opts.maxBytes || 300 * 1024 * 1024;
-    this.maxFiles = opts.maxFiles || 3000;
-    this.concurrency = opts.concurrency || 10;
+    this.maxBytes = opts.maxBytes || 1024 * 1024 * 1024; // 1GB：11 库分页+搜索+多档位工作集远超旧 300MB
+    this.maxFiles = opts.maxFiles || 10000;
+    this.concurrency = opts.concurrency || 16; // 冷图抓取+转码并发，首页几十张不排长队
     this.mem = new Map(); // key -> {buf, ct, etag, at}
     this.memBytes = 0;
     this.memMaxBytes = opts.memMaxBytes || 64 * 1024 * 1024;

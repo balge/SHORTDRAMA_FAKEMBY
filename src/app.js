@@ -937,6 +937,7 @@ function createApp(opts = {}) {
   let prefetchActive = 0;
   const prefetchQueue = [];
   function prefetchPlayable(seriesRec, epRec, itemId, priority = false) {
+    return; // 不预热：播放解析按需取（2026-12-27 用户定版）
     if (!seriesRec || !epRec || !itemId || prefetching.has(itemId)) return;
     if (cachedMediaFile(itemId)) return;
     // 预加载下一集进行中时，预热类预取直接让路（下轮预热再补）：此前
@@ -1039,6 +1040,7 @@ function createApp(opts = {}) {
       return;
     }
     preloadQueued.add(nextId);
+    prewarmPosters([E.posterOf(nextEp) || E.posterOf(detail)]);
     preloadState.triggered++;
     preloadState.active = { ...label, at: Date.now() };
     const t0 = Date.now();
@@ -1334,8 +1336,9 @@ function createApp(opts = {}) {
     return sendImage(req, res, img);
   }
   // 后台预热海报（首页列表返回后先抓前排，客户端请求时命中合并/缓存）
-  function prewarmPosters(urls, width = 480) {
-    const list = [...new Set((urls || []).filter(Boolean))].slice(0, 24);
+  function prewarmPosters(urls, width = 540) {
+    return; // 不预热：海报按需取
+    const list = [...new Set((urls || []).filter(Boolean))].slice(0, 24); // 首页每行 Limit=20，预热 24 足够
     if (!list.length) return;
     setImmediate(() => {
       for (const url of list) posterImage(url, width).catch(() => {});
@@ -1394,6 +1397,7 @@ function createApp(opts = {}) {
     });
   }
   function prewarmLibCovers(libs) {
+    return; // 不预热：库封面按需生成
     setImmediate(() => {
       for (const lib of libs || []) libCoverImage(lib, 800).catch(() => {});
     });
@@ -1718,7 +1722,7 @@ function createApp(opts = {}) {
       if (p === '/panel/api/bundle/check' && method === 'POST') {
         await readBody(req);
         const r = await updater.checkAndUpdate({ force: true }); libsMemo = null;
-        cache.clear(); libCoverCache.clear(); imageStore.clear(); // 模块更新后缓存全部失效
+        cache.clear(); libCoverCache.clear(); // 数据缓存失效；图片按 URL 不可变，不清
         return send(res, 200, r);
       }
       if (p === '/panel/api/modules/import' && method === 'POST') {
@@ -1726,7 +1730,7 @@ function createApp(opts = {}) {
         if (!body.source) return send(res, 400, { error: '缺少 source' });
         try {
           const id = runtime.loadSource(String(body.source), { file: body.file || 'panel-import.js' }); libsMemo = null;
-          cache.clear(); libCoverCache.clear(); imageStore.clear();
+          cache.clear(); libCoverCache.clear(); // 图片缓存不清，理由同模块更新
           return send(res, 200, { ok: true, id });
         } catch (e) { return send(res, 400, { error: e.message }); }
       }
@@ -1827,7 +1831,7 @@ function createApp(opts = {}) {
           if (seenSeries.has(seriesKey)) continue;
           seenSeries.add(seriesKey); recs.push(rec);
         }
-        const items = await Promise.all(recs.map(rec => itemForRecord(rec, ctx).catch(() => null)));
+        const items = recs.map(rec => episodeItemFast(rec, ctx)).filter(Boolean);
         // 继续观看列表出现即预取前几集，用户点续播不用等冷解析
         for (const rec of recs.slice(0, 3)) {
           if (rec.kind === 'episode') {
@@ -1897,18 +1901,6 @@ function createApp(opts = {}) {
         }
         const { total, items } = await listItems(lib, start, limit, extra);
         const mapped = items.map(it => E.seriesItem(it, registerSeries(lib, it), ctx, { lite: true, withSource: wantSources }));
-        // 后台预取前几部详情（冷详情是模块实调，最慢；用户点开前先热缓存）
-        if (start === 0 && !Object.keys(extra).length) {
-          prewarmPosters(items.map(it => E.posterOf(it)));
-          const top = items.slice(0, 3).map(it => registerSeries(lib, it));
-          setImmediate(async () => {
-            for (const rec of top) {
-              const hit = cache.peek('detail:' + rec.id);
-              if (hit && hit.fresh) continue;
-              await loadDetail(rec).catch(() => {});
-            }
-          });
-        }
         return send(res, 200, { Items: mapped, TotalRecordCount: total });
       }
       if (sub === 'Latest' || !parentId) {
@@ -1952,15 +1944,16 @@ function createApp(opts = {}) {
         if (seriesRec) jobs.push({ rec, seriesRec });
         if (jobs.length >= 20) break;
       }
-      const items = (await Promise.all(jobs.map(async ({ rec, seriesRec }) => {
-        const detail = await loadDetail(seriesRec).catch(() => null);
+      const items = (jobs.map(({ rec, seriesRec }) => {
+        const hit = cache.peek('detail:' + seriesRec.id);
+        const detail = (hit && hit.value) || null;
         const eps = (detail && detail.episodeItems) || [];
         const next = eps[(rec.epIndex ?? 0) + 1];
         if (!next) return null;
         const item = E.episodeItem(seriesRec, detail, next, (rec.epIndex ?? 0) + 1, ctx);
         delete item._ep;
         return item;
-      }))).filter(Boolean);
+      })).filter(Boolean);
       return send(res, 200, { Items: items, TotalRecordCount: items.length });
     }
 
@@ -2240,6 +2233,25 @@ function createApp(opts = {}) {
     return { seriesRec: rec, epRec: null };
   }
 
+  // Resume/NextUp 快速拼集条目：只用缓存详情，绝不等 loadDetail 拉平台
+  // （此前 Resume 每条等详情、NextUp 一次等 20 部，尾延迟全是它）。
+  function episodeItemFast(rec, ctx) {
+    try {
+      if (rec.kind !== 'episode') {
+        const metaItem = (rec.meta && rec.meta.item) || { title: rec.title, posterPath: rec.meta && rec.meta.poster };
+        return E.seriesItem(metaItem, rec, ctx);
+      }
+      const seriesRec = store.getItem(rec.parentId) || rec;
+      const hit = cache.peek('detail:' + seriesRec.id);
+      const detail = (hit && hit.value) || {};
+      const ep = (detail.episodeItems || [])[rec.epIndex ?? 0] ||
+        { link: rec.epLink, episode: rec.epNumber, title: rec.title };
+      const item = E.episodeItem(seriesRec, detail, ep, rec.epIndex ?? 0, ctx);
+      delete item._ep;
+      E.attachSource(item, rec.id, ctx, containerByWidget.get(rec.widgetId));
+      return item;
+    } catch { return null; }
+  }
   async function itemForRecord(rec, ctx, withDetail = false) {
     if (rec.kind === 'episode') {
       const seriesRec = store.getItem(rec.parentId);
@@ -2248,6 +2260,7 @@ function createApp(opts = {}) {
       const item = E.episodeItem(seriesRec || rec, detail, ep, rec.epIndex ?? 0, ctx);
       // 集详情打开即预取播放解析+解密（SenPlayer 点集先拉详情再 PlaybackInfo）
       if (seriesRec) prefetchPlayable(seriesRec, rec, rec.id, true);
+      setImmediate(() => preloadNextEpisode(rec.id));
       delete item._ep;
       E.attachSource(item, rec.id, ctx, containerByWidget.get(rec.widgetId));
       return item;
@@ -2298,8 +2311,8 @@ function createApp(opts = {}) {
         try {
           const { items } = await listItems(lib, 0, 50);
           prewarmPosters(items.map(it => E.posterOf(it)));
-          // 前 6 部详情预热（红果冷 loadDetail 实测可达 17s），前 2 部再预解析播放
-          for (const [pos, it] of items.slice(0, 6).entries()) {
+          // 前 2 部详情预热+预解析播放（此前 6 部/库 x11 库每轮抢平台接口与 CPU）
+          for (const [pos, it] of items.slice(0, 2).entries()) {
             const rec = registerSeries(lib, it);
             const hit = cache.peek('detail:' + rec.id);
             const detail = (!hit || !hit.fresh)

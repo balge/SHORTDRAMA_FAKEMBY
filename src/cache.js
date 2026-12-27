@@ -3,8 +3,8 @@
 // 策略：新鲜期内直接命中；过期先返回旧数据、后台刷新（stale-while-revalidate），
 // 不阻塞请求；手动刷新强制拉新；播放解析不进缓存（签名会过期）。
 // 容量上限：条目数与总字节双限，超限按最近最少使用（last_access）淘汰。
-const DEFAULT_MAX_ENTRIES = 2000;
-const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_ENTRIES = 5000;
+const DEFAULT_MAX_BYTES = 256 * 1024 * 1024; // 详情条目大，64MB 顶格淘汰重拉
 
 class DataCache {
   constructor(store, opts = {}) {
@@ -17,7 +17,7 @@ class DataCache {
     // 已解析值的内存 LRU：热命中不再每请求从 SQLite 读大 JSON 再 parse
     // （列表/详情可达数百 KB，parse 本身就是每请求十几毫秒）。
     this.mem = new Map(); this.memBytes = 0;
-    this.memMaxBytes = opts.memMaxBytes || 32 * 1024 * 1024;
+    this.memMaxBytes = opts.memMaxBytes || 64 * 1024 * 1024;
   }
 
   // 取缓存：返回 { value, fresh, updatedAt } 或 null
